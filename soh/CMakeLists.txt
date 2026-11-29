@@ -442,7 +442,11 @@ endif()
 ################################################################################
 # Anchor client version (fetched from upstream Shipwright tags at configure time for Switch/PC cross-play compat)
 ################################################################################
+# soh-anchor cross-play: default to a fixed version string shared with the Android fork
+# (RaynnCH-based). Pass -DANCHOR_CLIENT_VERSION= (empty) to restore the upstream-tag lookup below.
+set(ANCHOR_CLIENT_VERSION "soh-anchor-mix-1" CACHE STRING "Anchor client version string used for cross-play")
 if(CMAKE_SYSTEM_NAME MATCHES "NintendoSwitch")
+    if(NOT ANCHOR_CLIENT_VERSION)
     # Get upstream commit hash for release
     execute_process(
         COMMAND bash -c "git ls-remote https://github.com/HarbourMasters/Shipwright refs/tags/${CMAKE_PROJECT_VERSION} | awk '{print $1}' | cut -c 1-7"
@@ -451,6 +455,7 @@ if(CMAKE_SYSTEM_NAME MATCHES "NintendoSwitch")
         ERROR_QUIET
         TIMEOUT 15
     )
+    endif()
 
     if(ANCHOR_CLIENT_VERSION)
         message(STATUS "Anchor client version: ${ANCHOR_CLIENT_VERSION}")
