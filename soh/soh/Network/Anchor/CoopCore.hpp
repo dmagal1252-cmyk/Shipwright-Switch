@@ -7,6 +7,7 @@
 // colliders or the Anchor connection lives in Coop.cpp.
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
@@ -93,6 +94,10 @@ struct Stats {
     uint32_t killsGaveUp = 0;
     uint32_t presetDead = 0;  // enemies removed on spawn because the partner already defeated them
     uint32_t targetSwaps = 0; // enemy updates that used the remote player as target
+    uint32_t statesSent = 0;      // ACTOR_STATE packets sent (this device owned the room's enemies)
+    uint32_t statesReceived = 0;  // ACTOR_STATE packets received
+    uint32_t puppetFrames = 0;    // enemy updates that followed the owner's position
+    uint32_t ownerRooms = 0;      // times this device became the owner of a room's enemies
     uint32_t badPackets = 0;
 };
 
@@ -344,6 +349,121 @@ template <typename Fn> KillProcessStats ProcessKills(std::vector<KillEvent>& kil
         }
     }
     return stats;
+}
+
+// MARK: - Enemy position sync (stage 3): one owner simulates, the others follow
+
+constexpr size_t kMaxStateEntries = 96;     // enemies per ACTOR_STATE packet
+constexpr int kStateSendIntervalFrames = 2; // 20 Hz game logic -> 10 packets per second
+constexpr int kStateStaleFrames = 12;       // 0.6 s without news from the owner: simulate locally again
+constexpr float kPuppetLerp = 0.5f;         // fraction of the distance to the owner's position covered per frame
+constexpr float kPuppetSnapDistance = 150.0f; // farther than this: jump to the owner's position at once
+
+struct StateEntry {
+    int32_t actorId = -1;
+    int32_t index = -1;
+    float x = 0, y = 0, z = 0;
+    int32_t rotY = 0;      // world.rot.y (s16)
+    int32_t shapeRotY = 0; // shape.rot.y (s16)
+};
+
+// Latest news about an enemy from its owner, kept by the other devices.
+struct PuppetState {
+    float x = 0, y = 0, z = 0;
+    int32_t rotY = 0;
+    int32_t shapeRotY = 0;
+    uint32_t fromClientId = 0;
+    int64_t receivedFrame = 0;
+};
+
+namespace Json {
+
+inline double Round1(double v) {
+    return std::floor(v * 10.0 + 0.5) / 10.0;
+}
+
+// Entries travel as arrays [actorId, index, x, y, z, rotY, shapeRotY] to keep the packet small.
+inline void StatesToJson(int32_t scene, int32_t room, const std::vector<StateEntry>& entries, nlohmann::json& j) {
+    j["scene"] = scene;
+    j["room"] = room;
+    nlohmann::json list = nlohmann::json::array();
+    for (const StateEntry& e : entries) {
+        list.push_back(nlohmann::json::array(
+            { e.actorId, e.index, Round1(e.x), Round1(e.y), Round1(e.z), e.rotY, e.shapeRotY }));
+    }
+    j["e"] = list;
+}
+
+inline bool StatesFromJson(const nlohmann::json& j, int32_t& scene, int32_t& room, std::vector<StateEntry>& out) {
+    int64_t s, r;
+    if (!j.is_object() || !GetInt(j, "scene", 0, 0x7FFF, s) || !GetInt(j, "room", 0, 127, r)) {
+        return false;
+    }
+    auto it = j.find("e");
+    if (it == j.end() || !it->is_array() || it->size() > kMaxStateEntries) {
+        return false;
+    }
+    std::vector<StateEntry> entries;
+    for (const auto& item : *it) {
+        if (!item.is_array() || item.size() != 7) {
+            return false;
+        }
+        for (size_t i = 0; i < 7; i++) {
+            if (!item[i].is_number()) {
+                return false;
+            }
+        }
+        StateEntry e;
+        int64_t id = item[0].get<int64_t>();
+        int64_t idx = item[1].get<int64_t>();
+        double x = item[2].get<double>(), y = item[3].get<double>(), z = item[4].get<double>();
+        int64_t rot = item[5].get<int64_t>();
+        int64_t srot = item[6].get<int64_t>();
+        if (id < 0 || id > 0x7FFF || idx < 0 || idx > 0x7FFF || rot < -32768 || rot > 65535 || srot < -32768 ||
+            srot > 65535 || std::fabs(x) > 1e6 || std::fabs(y) > 1e6 || std::fabs(z) > 1e6) {
+            return false;
+        }
+        e.actorId = static_cast<int32_t>(id);
+        e.index = static_cast<int32_t>(idx);
+        e.x = static_cast<float>(x);
+        e.y = static_cast<float>(y);
+        e.z = static_cast<float>(z);
+        e.rotY = static_cast<int32_t>(rot);
+        e.shapeRotY = static_cast<int32_t>(srot);
+        entries.push_back(e);
+    }
+    scene = static_cast<int32_t>(s);
+    room = static_cast<int32_t>(r);
+    out = std::move(entries);
+    return true;
+}
+
+} // namespace Json
+
+// The owner of the enemies of a room is the lowest client id among the players in it (self included).
+inline uint32_t PickOwner(uint32_t selfId, const std::vector<uint32_t>& others) {
+    uint32_t owner = selfId;
+    for (uint32_t id : others) {
+        if (id != 0 && (owner == 0 || id < owner)) {
+            owner = id;
+        }
+    }
+    return owner;
+}
+
+// One frame of following the owner: moves cur toward target. Returns the new value.
+inline float StepToward(float cur, float target, float alpha = kPuppetLerp) {
+    return cur + (target - cur) * alpha;
+}
+
+// Shortest-way step for s16 angles (values are in the 0..65535 / -32768..32767 range of the game's s16).
+inline int32_t StepAngle(int32_t cur, int32_t target, float alpha = kPuppetLerp) {
+    int32_t diff = static_cast<int16_t>(static_cast<uint16_t>(target) - static_cast<uint16_t>(cur));
+    return static_cast<int16_t>(static_cast<int32_t>(cur) + static_cast<int32_t>(std::lround(diff * alpha)));
+}
+
+inline bool PuppetShouldSnap(float dx, float dy, float dz) {
+    return dx * dx + dy * dy + dz * dz > kPuppetSnapDistance * kPuppetSnapDistance;
 }
 
 // MARK: - Enemy targeting (stage 2)

@@ -90,6 +90,7 @@ class Anchor : public Network {
     void RefreshClientActors();
     void SetDummyPlayerClientId(const Actor* actor, uint32_t clientId);
 
+    void HandlePacket_ActorState(nlohmann::json payload);
     void HandlePacket_ActorDamage(nlohmann::json payload);
     void HandlePacket_ActorDefeated(nlohmann::json payload);
     void HandlePacket_AllClientState(nlohmann::json payload);
@@ -126,6 +127,7 @@ class Anchor : public Network {
     // Packet types //
     inline static const std::string ACTOR_DAMAGE = "ACTOR_DAMAGE";       // co-op: a hit on an enemy / boss
     inline static const std::string ACTOR_DEFEATED = "ACTOR_DEFEATED";   // co-op: an enemy / boss was defeated
+    inline static const std::string ACTOR_STATE = "ACTOR_STATE";         // co-op: where the owner's enemies are
     inline static const std::string ALL_CLIENT_STATE = "ALL_CLIENT_STATE";
     inline static const std::string DAMAGE_PLAYER = "DAMAGE_PLAYER";
     inline static const std::string DISABLE_ANCHOR = "DISABLE_ANCHOR";
@@ -166,6 +168,7 @@ class Anchor : public Network {
     bool CanTeleportTo(uint32_t clientId);
     uint32_t GetDummyPlayerClientId(const Actor* actor);
 
+    void SendPacket_ActorState(int32_t scene, int32_t room, const std::vector<CoopCore::StateEntry>& entries);
     void SendPacket_ActorDamage(const CoopCore::HitEvent& hit);
     void SendPacket_ActorDefeated(const CoopCore::KillEvent& kill);
     void SendPacket_ClearTeamState(std::string teamId);

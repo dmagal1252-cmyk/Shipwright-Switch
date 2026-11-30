@@ -26,16 +26,20 @@ namespace Coop {
 void Reset();
 
 bool ShareEnabled();     // CVar: share enemy damage & defeat
-bool TargetingEnabled(); // CVar: enemies may target the remote player (experimental)
+bool TargetingEnabled(); // enemies may target the remote player (CVar, or implied by position sync)
+bool SyncPositionsEnabled(); // CVar: one device simulates each enemy, the others follow its position
+bool SyncBossPositionsEnabled(); // CVar: same, for bosses
 
 // Engine hooks, registered by Anchor::RegisterCoopHooks
 void OnLocalDamage(void* collider, void* info, float damage);
 void OnCollisionStage(int32_t stage);
 void OnLocalDefeat(void* actor);
 void OnSceneSpawnActors();
+void OnActorUpdated(void* actor);
 void* EnemyTargetOverride(void* enemyActor, void* localPlayerActor);
 
 // Incoming packets (game thread)
+void HandleRemoteState(const nlohmann::json& payload);
 void HandleRemoteDamage(const nlohmann::json& payload);
 void HandleRemoteDefeated(const nlohmann::json& payload);
 

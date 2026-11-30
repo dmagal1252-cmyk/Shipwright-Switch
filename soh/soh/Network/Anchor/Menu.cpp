@@ -231,6 +231,20 @@ void AnchorMainMenu(WidgetInfo& info) {
                                          "closer than you. It only changes who they walk towards; each player still "
                                          "takes damage from the enemies on their own screen."));
 
+    UIWidgets::CVarCheckbox("Sync Enemy Positions", CVAR_REMOTE_ANCHOR("Coop.SyncEnemyPositions"),
+                            UIWidgets::CheckboxOptions()
+                                .Color(THEME_COLOR)
+                                .DefaultValue(true)
+                                .Tooltip("One player's game (the one with the lowest id in the room) simulates each "
+                                         "enemy and tells the others where it is, so everybody sees the same enemy "
+                                         "in the same place. Also makes enemies chase whichever Link is closer. "
+                                         "Needs a co-op build on every device."));
+    UIWidgets::CVarCheckbox("Sync Boss Positions", CVAR_REMOTE_ANCHOR("Coop.SyncBossPositions"),
+                            UIWidgets::CheckboxOptions()
+                                .Color(THEME_COLOR)
+                                .DefaultValue(true)
+                                .Tooltip("Same as above for bosses. Turn this off if a boss fight behaves strangely."));
+
     if (ImGui::TreeNode("Co-op status")) {
         const CoopCore::Stats& coopStats = Coop::GetStats();
         ImGui::Text("Protocol: %s", Anchor::clientVersion.c_str());
@@ -241,6 +255,8 @@ void AnchorMainMenu(WidgetInfo& info) {
                     coopStats.killsReceived, coopStats.killsDone, coopStats.killsForced, coopStats.killsGaveUp);
         ImGui::Text("Removed on spawn %u, target swaps %u, bad packets %u", coopStats.presetDead, coopStats.targetSwaps,
                     coopStats.badPackets);
+        ImGui::Text("Positions: states sent %u, received %u, enemy updates that followed the owner %u, rooms owned %u",
+                    coopStats.statesSent, coopStats.statesReceived, coopStats.puppetFrames, coopStats.ownerRooms);
         ImGui::TextDisabled("Recent events (full log: coop-log.txt in the SoH folder)");
         for (const std::string& line : Coop::GetLogLines()) {
             ImGui::TextUnformatted(line.c_str());

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <set>
 
@@ -298,6 +299,108 @@ HitResult InjectHit(Actor* target, const HitEvent& hit, bool lethal) {
     return HitResult::Applied;
 }
 
+// MARK: - Stage 3: one simulation per enemy. The owner (lowest client id in the room) sends where its enemies are,
+// the other devices keep running their own copy (animation, sounds, effects) but follow the owner's position.
+
+std::map<ActorKey, PuppetState> sPuppets; // latest news per enemy, kept by the devices that do not own the room
+int sStateTick = 0;
+bool sPuppetRoom = false; // this frame: somebody else owns the enemies of the room we are in
+uint32_t sOwnerId = 0;
+bool sWasOwner = false;
+
+bool PositionsSyncedFor(const Actor* actor) {
+    if (actor->category == ACTORCAT_ENEMY) {
+        return true;
+    }
+    return actor->category == ACTORCAT_BOSS && SyncBossPositionsEnabled();
+}
+
+// Ids of the other players that are in the same scene and room as this device
+void RoomMembers(std::vector<uint32_t>& others) {
+    others.clear();
+    for (auto& [id, client] : Anchor::Instance->clients) {
+        if (client.self || !client.online || !client.isSaveLoaded) {
+            continue;
+        }
+        if (client.sceneNum != gPlayState->sceneNum || client.curRoomNum != gPlayState->roomCtx.curRoom.num) {
+            continue;
+        }
+        others.push_back(client.clientId != 0 ? client.clientId : id);
+    }
+}
+
+void UpdateOwnership() {
+    std::vector<uint32_t> others;
+    RoomMembers(others);
+    uint32_t self = Anchor::Instance->ownClientId;
+
+    if (!SyncPositionsEnabled() || others.empty() || self == 0) {
+        sPuppetRoom = false;
+        sOwnerId = self;
+        if (sWasOwner) {
+            CoopLog("no longer sharing enemy positions (alone in the room or option off)");
+        }
+        sWasOwner = false;
+        return;
+    }
+
+    sOwnerId = PickOwner(self, others);
+    sPuppetRoom = sOwnerId != self;
+    bool owner = !sPuppetRoom;
+    if (owner && !sWasOwner) {
+        sStats.ownerRooms++;
+        CoopLog("this device now simulates the enemies of scene=%d room=%d (%d other player(s) there)",
+                gPlayState->sceneNum, gPlayState->roomCtx.curRoom.num, static_cast<int>(others.size()));
+    } else if (!owner && sWasOwner) {
+        CoopLog("device #%u now simulates the enemies of this room, following it", static_cast<unsigned>(sOwnerId));
+    }
+    sWasOwner = owner;
+}
+
+// The owner tells the others where its enemies and bosses are (10 times per second, one packet for all of them)
+void SendStates() {
+    if (!sWasOwner || (++sStateTick % kStateSendIntervalFrames) != 0) {
+        return;
+    }
+
+    std::vector<StateEntry> entries;
+    const int categories[2] = { ACTORCAT_ENEMY, ACTORCAT_BOSS };
+    for (int category : categories) {
+        for (Actor* actor = gPlayState->actorCtx.actorLists[category].head; actor != nullptr; actor = actor->next) {
+            if (entries.size() >= kMaxStateEntries) {
+                break;
+            }
+            if (actor->update == nullptr || actor->room != gPlayState->roomCtx.curRoom.num ||
+                !PositionsSyncedFor(actor)) {
+                continue;
+            }
+            // only the ones that are actually being updated (not culled): the others did not move
+            if (!(actor->flags & (ACTOR_FLAG_UPDATE_CULLING_DISABLED | ACTOR_FLAG_INSIDE_CULLING_VOLUME))) {
+                continue;
+            }
+            ActorKey key = MakeKey(actor);
+            if (!key.IsValid()) {
+                continue;
+            }
+            StateEntry entry;
+            entry.actorId = key.actorId;
+            entry.index = key.index;
+            entry.x = actor->world.pos.x;
+            entry.y = actor->world.pos.y;
+            entry.z = actor->world.pos.z;
+            entry.rotY = actor->world.rot.y;
+            entry.shapeRotY = actor->shape.rot.y;
+            entries.push_back(entry);
+        }
+    }
+
+    if (entries.empty()) {
+        return;
+    }
+    Anchor::Instance->SendPacket_ActorState(gPlayState->sceneNum, gPlayState->roomCtx.curRoom.num, entries);
+    sStats.statesSent++;
+}
+
 } // namespace
 
 // MARK: - Public API
@@ -306,12 +409,24 @@ bool ShareEnabled() {
     return CVarGetInteger(CVAR_REMOTE_ANCHOR("Coop.ShareCombat"), 1) != 0;
 }
 
+bool SyncPositionsEnabled() {
+    return CVarGetInteger(CVAR_REMOTE_ANCHOR("Coop.SyncEnemyPositions"), 1) != 0;
+}
+
+bool SyncBossPositionsEnabled() {
+    return CVarGetInteger(CVAR_REMOTE_ANCHOR("Coop.SyncBossPositions"), 1) != 0;
+}
+
+// Position sync only makes sense if both copies of an enemy think about the same two Links
 bool TargetingEnabled() {
-    return CVarGetInteger(CVAR_REMOTE_ANCHOR("Coop.EnemiesTargetBoth"), 0) != 0;
+    return CVarGetInteger(CVAR_REMOTE_ANCHOR("Coop.EnemiesTargetBoth"), 0) != 0 || SyncPositionsEnabled();
 }
 
 void Reset() {
     std::lock_guard<std::recursive_mutex> lock(sMutex);
+    sPuppets.clear();
+    sPuppetRoom = false;
+    sWasOwner = false;
     sAnnounced.Clear();
     sRemoteDead.Clear();
     sHits.clear();
@@ -436,6 +551,93 @@ void OnLocalDefeat(void* actorPtr) {
 
 // MARK: - Receiving (partner events -> local world)
 
+void HandleRemoteState(const nlohmann::json& payload) {
+    int32_t scene = 0, room = 0;
+    std::vector<StateEntry> entries;
+    if (!Json::StatesFromJson(payload, scene, room, entries)) {
+        sStats.badPackets++;
+        SPDLOG_WARN("[Coop] malformed ACTOR_STATE packet ignored");
+        return;
+    }
+    sStats.statesReceived++;
+
+    if (!SyncEnabled() || !SyncPositionsEnabled() || scene != gPlayState->sceneNum ||
+        room != gPlayState->roomCtx.curRoom.num) {
+        return;
+    }
+
+    uint32_t from = 0;
+    if (payload.contains("clientId") && payload.at("clientId").is_number_unsigned()) {
+        from = payload.at("clientId").get<uint32_t>();
+    }
+
+    std::lock_guard<std::recursive_mutex> lock(sMutex);
+    if (sPuppets.size() > 1024) {
+        sPuppets.clear(); // cannot happen with real rooms; keeps memory bounded whatever arrives
+    }
+    int64_t frame = static_cast<int64_t>(gPlayState->gameplayFrames);
+    for (const StateEntry& entry : entries) {
+        ActorKey key;
+        key.scene = scene;
+        key.room = room;
+        key.actorId = entry.actorId;
+        key.index = entry.index;
+        PuppetState& state = sPuppets[key];
+        state.x = entry.x;
+        state.y = entry.y;
+        state.z = entry.z;
+        state.rotY = entry.rotY;
+        state.shapeRotY = entry.shapeRotY;
+        state.fromClientId = from;
+        state.receivedFrame = frame;
+    }
+}
+
+// Runs right after each actor's update. On a device that does not own the room's enemies, the enemy keeps its own
+// behaviour but is pulled to where the owner says it is.
+void OnActorUpdated(void* actorPtr) {
+    if (!sPuppetRoom || gPlayState == nullptr) {
+        return;
+    }
+
+    Actor* actor = static_cast<Actor*>(actorPtr);
+    if (actor == nullptr || !IsCombatant(actor) || !PositionsSyncedFor(actor)) {
+        return;
+    }
+
+    ActorKey key = MakeKey(actor);
+    if (!key.IsValid()) {
+        return;
+    }
+
+    std::lock_guard<std::recursive_mutex> lock(sMutex);
+    auto it = sPuppets.find(key);
+    if (it == sPuppets.end()) {
+        return;
+    }
+    const PuppetState& state = it->second;
+    if (state.fromClientId != sOwnerId ||
+        static_cast<int64_t>(gPlayState->gameplayFrames) - state.receivedFrame > kStateStaleFrames) {
+        return; // not the owner's word, or old news: behave on our own
+    }
+
+    float dx = state.x - actor->world.pos.x;
+    float dy = state.y - actor->world.pos.y;
+    float dz = state.z - actor->world.pos.z;
+    if (PuppetShouldSnap(dx, dy, dz)) {
+        actor->world.pos.x = state.x;
+        actor->world.pos.y = state.y;
+        actor->world.pos.z = state.z;
+    } else {
+        actor->world.pos.x = StepToward(actor->world.pos.x, state.x);
+        actor->world.pos.y = StepToward(actor->world.pos.y, state.y);
+        actor->world.pos.z = StepToward(actor->world.pos.z, state.z);
+    }
+    actor->world.rot.y = static_cast<s16>(StepAngle(actor->world.rot.y, state.rotY));
+    actor->shape.rot.y = static_cast<s16>(StepAngle(actor->shape.rot.y, state.shapeRotY));
+    sStats.puppetFrames++;
+}
+
 void HandleRemoteDamage(const nlohmann::json& payload) {
     HitEvent hit;
     if (!Json::HitFromJson(payload, hit)) {
@@ -536,8 +738,13 @@ void OnCollisionStage(int32_t stage) {
     if (!SyncEnabled()) {
         sHits.clear();
         sKills.clear();
+        sPuppetRoom = false;
+        sWasOwner = false;
         return;
     }
+
+    UpdateOwnership();
+    SendStates();
 
     // Defeats first: they use the lethal override and the fake-hit slots
     KillProcessStats killStats = ProcessKills(sKills, [&](KillEvent& kill, KillAction action) {
@@ -605,6 +812,7 @@ void OnSceneSpawnActors() {
     }
 
     std::lock_guard<std::recursive_mutex> lock(sMutex);
+    sPuppets.clear(); // a new room: the owner's old news is about other enemies
 
     // Keep bookkeeping only for scenes somebody is in
     std::set<int32_t> keepScenes;
@@ -731,6 +939,7 @@ void Anchor::RegisterCoopHooks() {
     COND_HOOK(OnEnemyDefeat, isConnected, [](void* actor) { Coop::OnLocalDefeat(actor); });
     COND_HOOK(OnBossDefeat, isConnected, [](void* actor) { Coop::OnLocalDefeat(actor); });
     COND_HOOK(OnSceneSpawnActors, isConnected, []() { Coop::OnSceneSpawnActors(); });
+    COND_HOOK(OnActorUpdate, isConnected, [](void* actor) { Coop::OnActorUpdated(actor); });
 
     GameInteractor_SetActorTargetOverride(isConnected ? &Coop::EnemyTargetOverride : nullptr);
 }

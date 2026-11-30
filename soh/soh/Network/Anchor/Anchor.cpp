@@ -136,6 +136,8 @@ void Anchor::ProcessIncomingPacketQueue() {
                 HandlePacket_ActorDamage(payload);
             else if (packetType == ACTOR_DEFEATED)
                 HandlePacket_ActorDefeated(payload);
+            else if (packetType == ACTOR_STATE)
+                HandlePacket_ActorState(payload);
             else if (packetType == DAMAGE_PLAYER)
                 HandlePacket_DamagePlayer(payload);
             else if (packetType == DISABLE_ANCHOR)
