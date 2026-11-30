@@ -84,6 +84,8 @@ struct Stats {
     uint32_t hitsReceived = 0;
     uint32_t hitsApplied = 0;
     uint32_t hitsExpired = 0;
+    uint32_t hitsNotFound = 0;   // expired because the enemy does not exist here
+    uint32_t hitsNoCollider = 0; // expired because the enemy had no hittable collider (culled, invulnerable...)
     uint32_t killsSent = 0;
     uint32_t killsReceived = 0;
     uint32_t killsDone = 0;   // local copy confirmed gone (died or was already gone)

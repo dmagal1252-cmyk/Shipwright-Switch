@@ -234,8 +234,9 @@ void AnchorMainMenu(WidgetInfo& info) {
     if (ImGui::TreeNode("Co-op status")) {
         const CoopCore::Stats& coopStats = Coop::GetStats();
         ImGui::Text("Protocol: %s", Anchor::clientVersion.c_str());
-        ImGui::Text("Hits: sent %u, received %u, applied %u, expired %u", coopStats.hitsSent, coopStats.hitsReceived,
-                    coopStats.hitsApplied, coopStats.hitsExpired);
+        ImGui::Text("Hits: sent %u, received %u, applied %u, dropped %u (no enemy %u, no collider %u)",
+                    coopStats.hitsSent, coopStats.hitsReceived, coopStats.hitsApplied, coopStats.hitsExpired,
+                    coopStats.hitsNotFound, coopStats.hitsNoCollider);
         ImGui::Text("Defeats: sent %u, received %u, done %u, forced %u, gave up %u", coopStats.killsSent,
                     coopStats.killsReceived, coopStats.killsDone, coopStats.killsForced, coopStats.killsGaveUp);
         ImGui::Text("Removed on spawn %u, target swaps %u, bad packets %u", coopStats.presetDead, coopStats.targetSwaps,

@@ -12,6 +12,7 @@
 
 #include <ship/Context.h>
 
+#include "soh/ActorDB.h"
 #include "soh/Enhancements/game-interactor/GameInteractor.h"
 #include "soh/Enhancements/game-interactor/GameInteractor_Hooks.h"
 #include "soh/ObjectExtension/ActorListIndex.h"
@@ -92,6 +93,18 @@ void CoopLog(const char* fmt, ...) {
 }
 
 // MARK: - Helpers
+
+// "scene=.. room=.. actor=0x.. idx=.. (En_Dekubaba)": the actor's name makes the logs readable
+std::string KeyLabel(const ActorKey& key) {
+    std::string name = "?";
+    try {
+        if (ActorDB::Instance != nullptr && key.actorId >= 0 && key.actorId < ActorDB::Instance->GetEntryCount()) {
+            name = ActorDB::Instance->RetrieveEntry(key.actorId).name;
+        }
+    } catch (...) {
+    }
+    return key.ToString() + " (" + name + ")";
+}
 
 bool SyncEnabled() {
     Anchor* anchor = Anchor::Instance;
@@ -388,7 +401,7 @@ void OnLocalDamage(void* colliderPtr, void* infoPtr, float damage) {
 
     Anchor::Instance->SendPacket_ActorDamage(hit);
     sStats.hitsSent++;
-    CoopLog("sent hit %s col=%d elem=%d flags=%08X dmg=%u", key.ToString().c_str(), hit.col, hit.elem,
+    CoopLog("sent hit %s col=%d elem=%d flags=%08X dmg=%u", KeyLabel(key).c_str(), hit.col, hit.elem,
             static_cast<unsigned>(hit.dmgFlags), static_cast<unsigned>(hit.damage));
 }
 
@@ -418,7 +431,7 @@ void OnLocalDefeat(void* actorPtr) {
     kill.isBoss = actor->category == ACTORCAT_BOSS;
     Anchor::Instance->SendPacket_ActorDefeated(kill);
     sStats.killsSent++;
-    CoopLog("sent defeat %s%s", key.ToString().c_str(), kill.isBoss ? " (boss)" : "");
+    CoopLog("sent defeat %s%s", KeyLabel(key).c_str(), kill.isBoss ? " [boss]" : "");
 }
 
 // MARK: - Receiving (partner events -> local world)
@@ -444,7 +457,7 @@ void HandleRemoteDamage(const nlohmann::json& payload) {
         SPDLOG_WARN("[Coop] pending hit queue full, dropped the oldest");
     }
     CoopLog("recv hit from #%u %s flags=%08X dmg=%u", static_cast<unsigned>(hit.fromClientId),
-            hit.key.ToString().c_str(), static_cast<unsigned>(hit.dmgFlags), static_cast<unsigned>(hit.damage));
+            KeyLabel(hit.key).c_str(), static_cast<unsigned>(hit.dmgFlags), static_cast<unsigned>(hit.damage));
 }
 
 void HandleRemoteDefeated(const nlohmann::json& payload) {
@@ -465,7 +478,7 @@ void HandleRemoteDefeated(const nlohmann::json& payload) {
 
     std::lock_guard<std::recursive_mutex> lock(sMutex);
     if (!sAnnounced.Add(kill.key)) {
-        CoopLog("recv defeat %s (already known)", kill.key.ToString().c_str());
+        CoopLog("recv defeat %s (already known)", KeyLabel(kill.key).c_str());
         return;
     }
 
@@ -473,11 +486,11 @@ void HandleRemoteDefeated(const nlohmann::json& payload) {
         if (FindActor(kill.key) != nullptr) {
             PushBounded(sKills, kill, kMaxPendingKills);
             CoopLog("recv defeat from #%u %s%s -> making the local copy die", static_cast<unsigned>(kill.fromClientId),
-                    kill.key.ToString().c_str(), kill.isBoss ? " (boss)" : "");
+                    KeyLabel(kill.key).c_str(), kill.isBoss ? " [boss]" : "");
             return;
         }
         if (kill.key.room == gPlayState->roomCtx.curRoom.num) {
-            CoopLog("recv defeat %s (local copy already gone)", kill.key.ToString().c_str());
+            CoopLog("recv defeat %s (local copy already gone)", KeyLabel(kill.key).c_str());
             return;
         }
     }
@@ -486,7 +499,7 @@ void HandleRemoteDefeated(const nlohmann::json& payload) {
     // regular flag sync of Anchor (their defeat flags), they are never removed silently.
     if (!kill.isBoss) {
         sRemoteDead.Add(kill.key);
-        CoopLog("recv defeat %s (not loaded here, remembered)", kill.key.ToString().c_str());
+        CoopLog("recv defeat %s (not loaded here, remembered)", KeyLabel(kill.key).c_str());
     }
 }
 
@@ -530,13 +543,17 @@ void OnCollisionStage(int32_t stage) {
     KillProcessStats killStats = ProcessKills(sKills, [&](KillEvent& kill, KillAction action) {
         Actor* actor = FindActor(kill.key);
         if (actor == nullptr) {
+            CoopLog("defeat %s: local copy is gone (after %d frames)", KeyLabel(kill.key).c_str(), kill.frames);
             return KillStep::Gone;
         }
         if (actor->colChkInfo.health == 0) {
-            return KillStep::Gone; // already dying through its own death sequence
+            // already dying through its own death sequence
+            CoopLog("defeat %s: already dying by itself (after %d frames)", KeyLabel(kill.key).c_str(), kill.frames);
+            return KillStep::Gone;
         }
         if (action == KillAction::ForceKill) {
-            CoopLog("defeat %s did not die by itself, removing it", kill.key.ToString().c_str());
+            CoopLog("defeat %s: still alive after %d frames of lethal hits, removing it", KeyLabel(kill.key).c_str(),
+                    kill.frames);
             Actor_Kill(actor);
             return KillStep::Forced;
         }
@@ -544,7 +561,12 @@ void OnCollisionStage(int32_t stage) {
         HitEvent lethal;
         lethal.key = kill.key;
         lethal.damage = 8;
-        InjectHit(actor, lethal, true);
+        HitResult result = InjectHit(actor, lethal, true);
+        if (kill.frames == 0 || kill.frames == 20) { // first attempt, and one second later
+            CoopLog("defeat %s: lethal hit %s (health=%u, frame %d)", KeyLabel(kill.key).c_str(),
+                    result == HitResult::Applied ? "injected" : "NOT injected (no hittable collider)",
+                    static_cast<unsigned>(actor->colChkInfo.health), kill.frames);
+        }
         return KillStep::Working;
     });
     sStats.killsDone += killStats.done;
@@ -556,19 +578,24 @@ void OnCollisionStage(int32_t stage) {
 
     HitProcessStats hitStats = ProcessHits(sHits, [&](HitEvent& hit) {
         Actor* actor = FindActor(hit.key);
-        if (actor == nullptr) {
-            return HitResult::NotFound;
+        HitResult result = actor == nullptr ? HitResult::NotFound : InjectHit(actor, hit, false);
+        if (result == HitResult::Applied) {
+            CoopLog("applied hit %s elem=%d flags=%08X (health before=%u)", KeyLabel(hit.key).c_str(), hit.elem,
+                    static_cast<unsigned>(hit.dmgFlags),
+                    static_cast<unsigned>(actor != nullptr ? actor->colChkInfo.health : 0));
+        } else if (hit.ttl <= 1) { // last attempt: say why it is being dropped
+            if (result == HitResult::NotFound) {
+                sStats.hitsNotFound++;
+                CoopLog("hit DROPPED: %s does not exist on this device", KeyLabel(hit.key).c_str());
+            } else {
+                sStats.hitsNoCollider++;
+                CoopLog("hit DROPPED: %s has no hittable collider", KeyLabel(hit.key).c_str());
+            }
         }
-        return InjectHit(actor, hit, false);
+        return result;
     });
     sStats.hitsApplied += hitStats.applied;
     sStats.hitsExpired += hitStats.expired;
-    if (hitStats.applied > 0) {
-        CoopLog("applied %d remote hit(s)", hitStats.applied);
-    }
-    if (hitStats.expired > 0) {
-        CoopLog("%d remote hit(s) expired (enemy missing or collider never ready)", hitStats.expired);
-    }
 }
 
 // Called right after a room's actors were spawned (the setup actor indices are valid by now).
@@ -608,7 +635,7 @@ void OnSceneSpawnActors() {
 
             // Written to coop-log.txt only: lets two devices' logs be compared to confirm they agree on the keys
             if (keyedEnemies + keyedBosses < 60) {
-                std::string keyLine = "  key " + key.ToString();
+                std::string keyLine = "  key " + KeyLabel(key);
                 AppendToFile(keyLine.c_str());
             }
             if (category == ACTORCAT_ENEMY) {
@@ -622,7 +649,7 @@ void OnSceneSpawnActors() {
                 sAnnounced.Add(key);
                 Actor_Kill(actor);
                 sStats.presetDead++;
-                CoopLog("enemy %s was already defeated by the partner, removed", key.ToString().c_str());
+                CoopLog("enemy %s was already defeated by the partner, removed", KeyLabel(key).c_str());
                 continue;
             }
 
