@@ -16,7 +16,8 @@ extern std::shared_ptr<AnchorRoomWindow> mAnchorRoomWindow;
 static const char* pvpModes[3] = { "Off", "On", "On + Friendly Fire" };
 static std::vector<const char*> teleportModes = { "None", "Team Only", "All" };
 static std::vector<const char*> showLocationsModes = { "None", "Team Only", "All" };
-static std::vector<const char*> healthModes = { "Independent", "Shared damage & healing", "Shared death" };
+static std::vector<const char*> healthModes = { "Independent", "Shared damage & healing",
+                                                  "Shared death (team fails when one hits 0)" };
 // Order must match HeartsButton in Coop.cpp
 static std::vector<const char*> heartsButtons = { "L3 (press the left stick)", "R3 (press the right stick)",
                                                   "Back / Select",             "D-Pad Up",
@@ -344,14 +345,16 @@ void AnchorAdminMenu(WidgetInfo& info) {
     if (UIWidgets::CVarCombobox("Link's Health (co-op):", CVAR_REMOTE_ANCHOR("RoomSettings.CoopHealthMode"),
                                 healthModes,
                                 UIWidgets::ComboboxOptions()
-                                    .DefaultIndex(1)
+                                    .DefaultIndex(2)
                                     .LabelPosition(UIWidgets::LabelPositions::Above)
                                     .Color(THEME_COLOR)
-                                    .Tooltip("Independent: each Link has its own health.\n"
+                                    .Tooltip("Shared death (default): every Link keeps its own hearts. Damage and "
+                                             "healing (potions, fairies, hearts) are NOT shared, but when one Link "
+                                             "loses all of its hearts the team has failed and everybody dies. A Link "
+                                             "revived by its own fairy does not count as dead.\n"
+                                             "Independent: each Link has its own health, nobody else is affected.\n"
                                              "Shared damage & healing: any damage or healing one Link gets is applied "
-                                             "to all; if one dies, all die.\n"
-                                             "Shared death: health stays separate, but when one Link dies the others "
-                                             "die too."))) {
+                                             "to all; if one dies, all die."))) {
         anchor->SendPacket_UpdateRoomState();
     }
     if (UIWidgets::CVarCheckbox("Sync Items & Flags", CVAR_REMOTE_ANCHOR("RoomSettings.SyncItemsAndFlags"),

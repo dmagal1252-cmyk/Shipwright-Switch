@@ -23,7 +23,9 @@ nlohmann::json Anchor::PrepRoomState() {
         payload["syncItemsAndFlags"] = 0;
         payload["coopHealthMode"] = 0;
     } else {
-        payload["coopHealthMode"] = CVarGetInteger(CVAR_REMOTE_ANCHOR("RoomSettings.CoopHealthMode"), 1);
+        // default 2 = shared death: every Link keeps its own hearts (no shared damage, no shared healing); when one Link
+        // loses all hearts the team has failed and everybody dies
+        payload["coopHealthMode"] = CVarGetInteger(CVAR_REMOTE_ANCHOR("RoomSettings.CoopHealthMode"), 2);
         payload["pvpMode"] = CVarGetInteger(CVAR_REMOTE_ANCHOR("RoomSettings.PvpMode"), 1);
         payload["showLocationsMode"] = CVarGetInteger(CVAR_REMOTE_ANCHOR("RoomSettings.ShowLocationsMode"), 1);
         // co-op: teleporting to a partner is the way out of softlocks, so the default is "All" (not just the same team)

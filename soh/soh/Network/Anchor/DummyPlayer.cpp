@@ -93,6 +93,12 @@ void DummyPlayer_Init(Actor* actor, PlayState* play) {
     }
 }
 
+// The partner's Link is never drawn using a bottle item (potion, fairy, milk, bug...): no bottle in the hand, no contents
+// and no drinking props, which glitch on a remote Link. What happens to the bottle contents travels in PLAYER_BOTTLE.
+static bool IsBottleItemAction(s32 itemAction) {
+    return itemAction >= PLAYER_IA_BOTTLE && itemAction <= PLAYER_IA_BOTTLE_FAIRY;
+}
+
 void Math_Vec3s_Copy(Vec3s* dest, Vec3s* src) {
     dest->x = src->x;
     dest->y = src->y;
@@ -133,8 +139,8 @@ void DummyPlayer_Update(Actor* actor, PlayState* play) {
     player->currentTunic = client.currentTunic;
     player->stateFlags1 = client.stateFlags1;
     player->stateFlags2 = client.stateFlags2;
-    player->itemAction = client.itemAction;
-    player->heldItemAction = client.heldItemAction;
+    player->itemAction = IsBottleItemAction(client.itemAction) ? PLAYER_IA_NONE : client.itemAction;
+    player->heldItemAction = IsBottleItemAction(client.heldItemAction) ? PLAYER_IA_NONE : client.heldItemAction;
     player->invincibilityTimer = client.invincibilityTimer;
     player->unk_862 =
         (client.unk_862 > (s16)GID_MAXIMUM) ? (s16)GID_STONE_OF_AGONY : client.unk_862; // prevent OOB, show SoA if OOB
@@ -163,13 +169,14 @@ void DummyPlayer_Update(Actor* actor, PlayState* play) {
         player->actor.world.pos.y += diff.y * player->actor.scale.y;
     }
 
-    if (player->modelGroup != client.modelGroup) {
+    const u8 modelGroup = client.modelGroup == PLAYER_MODELGROUP_BOTTLE ? PLAYER_MODELGROUP_DEFAULT : client.modelGroup;
+    if (player->modelGroup != modelGroup) {
         // Hack to account for usage of gSaveContext
         s32 originalAge = gSaveContext.linkAge;
         gSaveContext.linkAge = client.linkAge;
         u8 originalButtonItem0 = gSaveContext.equips.buttonItems[0];
         gSaveContext.equips.buttonItems[0] = client.buttonItem0;
-        Player_SetModelGroup(player, client.modelGroup);
+        Player_SetModelGroup(player, modelGroup);
         gSaveContext.linkAge = originalAge;
         gSaveContext.equips.buttonItems[0] = originalButtonItem0;
     }
