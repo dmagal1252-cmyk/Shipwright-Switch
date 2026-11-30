@@ -1,6 +1,7 @@
 #include <ship/Context.h>
 
 #include "Anchor.h"
+#include "AnchorServer.h"
 #include "soh/SohGui/SohGui.hpp"
 #include "soh/SohGui/SohMenu.h"
 #include "soh/util.h"
@@ -25,6 +26,59 @@ void AnchorMainMenu(WidgetInfo& info) {
     std::string anchorName = CVarGetString(CVAR_REMOTE_ANCHOR("Name"), "");
     bool isFormValid = !SohUtils::IsStringEmpty(host) && port > 1024 && port < 65535 &&
                        !SohUtils::IsStringEmpty(anchorRoomId) && !SohUtils::IsStringEmpty(anchorName);
+
+    // ---- Hospedar neste aparelho (servidor embutido) ----
+    auto& hostServer = AnchorServer::Get();
+    ImGui::SeparatorText("Host a Room on This Device");
+    if (hostServer.IsRunning()) {
+        ImGui::Text("%s Hosting on port %u (%d online)", ICON_FA_CHECK, (unsigned)hostServer.GetPort(),
+                    hostServer.GetOnlineCount());
+        std::vector<std::string> addrs = AnchorServer::GetLocalAddresses();
+        if (addrs.empty()) {
+            ImGui::TextWrapped("Other devices: set Host to this device's Wi-Fi IP address.");
+        } else {
+            for (const auto& a : addrs) {
+                ImGui::Text("Other devices: Host = %s", a.c_str());
+            }
+        }
+        UIWidgets::PushStyleButton(UIWidgets::ColorValues.at(UIWidgets::Colors::Red));
+        if (ImGui::Button("Stop Hosting", ImVec2(-1.0f, 0.0f))) {
+            if (anchor->isEnabled && host == "127.0.0.1") {
+                CVarClear(CVAR_REMOTE_ANCHOR("Enabled"));
+                Ship::Context::GetRawInstance()->GetWindow()->GetGui()->SaveConsoleVariablesNextFrame();
+                anchor->Disable();
+            }
+            hostServer.Stop();
+        }
+        UIWidgets::PopStyleButton();
+    } else {
+        ImGui::BeginDisabled(anchor->isEnabled);
+        UIWidgets::PushStyleButton(THEME_COLOR);
+        if (ImGui::Button("Start Hosting", ImVec2(-1.0f, 0.0f))) {
+            if (hostServer.Start(port)) {
+                // Este aparelho tambem joga: conecta no proprio servidor.
+                CVarSetString(CVAR_REMOTE_ANCHOR("Host"), "127.0.0.1");
+                host = "127.0.0.1";
+                if (!SohUtils::IsStringEmpty(anchorRoomId) && !SohUtils::IsStringEmpty(anchorName) && port > 1024 &&
+                    port < 65535) {
+                    CVarSetInteger(CVAR_REMOTE_ANCHOR("Enabled"), 1);
+                    Ship::Context::GetRawInstance()->GetWindow()->GetGui()->SaveConsoleVariablesNextFrame();
+                    anchor->Enable();
+                } else {
+                    Ship::Context::GetRawInstance()->GetWindow()->GetGui()->SaveConsoleVariablesNextFrame();
+                }
+            }
+        }
+        UIWidgets::PopStyleButton();
+        UIWidgets::Tooltip("Runs the Anchor server inside this game, so other devices (PC, Android, Switch) can "
+                           "connect to this one. Uses the Port below. Fill in Name and Room ID first.");
+        ImGui::EndDisabled();
+        std::string hostError = hostServer.GetLastError();
+        if (!hostError.empty()) {
+            ImGui::TextWrapped("Could not start: %s", hostError.c_str());
+        }
+    }
+    ImGui::Spacing();
 
     ImGui::SeparatorText("Connection Settings");
 
