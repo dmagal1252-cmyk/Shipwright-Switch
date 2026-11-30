@@ -33,6 +33,12 @@ extern "C" {
 extern PlayState* gPlayState;
 }
 
+// The drawing code lives OUTSIDE every namespace on purpose: OPEN_DISPS / CLOSE_DISPS declare
+// FrameInterpolation_RecordOpenChild / RecordCloseChild at block scope, and inside a namespace that would declare
+// *another* function (C++ linkage) instead of the game's C one -> link error.
+static void CoopHearts_Setup();
+static void CoopHearts_DrawRow(const AnchorClient& client, float baseY, Vtx* quad);
+
 namespace Coop {
 
 using namespace CoopCore;
@@ -1301,7 +1307,64 @@ bool HeartsButtonDown() {
     return false;
 }
 
-void DrawOneHeartRow(const AnchorClient& client, float baseY) {
+} // namespace
+
+// Once per frame (OnGameFrameUpdate): is the button down? Keeps the hearts visible for a moment.
+void TickHeartsButton() {
+    if (Anchor::Instance == nullptr || gPlayState == nullptr) {
+        return;
+    }
+    sHeartsVisibleUntil = HeartsVisibleUntil(HeartsButtonDown(), NowMs(), sHeartsVisibleUntil);
+}
+
+// At the end of the world drawing (OnPlayDrawEnd)
+void DrawPartnerHearts() {
+    Anchor* anchor = Anchor::Instance;
+    if (anchor == nullptr || gPlayState == nullptr || !anchor->IsSaveLoaded() || NowMs() > sHeartsVisibleUntil) {
+        return;
+    }
+
+    if (!sHeartQuadReady) {
+        std::memset(sHeartQuad, 0, sizeof(sHeartQuad));
+        Ship_CreateQuadVertexGroup(sHeartQuad, 0, 0, 16, 16, 0);
+        sHeartQuadReady = true;
+    }
+
+    bool setup = false;
+    for (auto& [clientId, client] : anchor->clients) {
+        if (client.self || !client.online || !client.isSaveLoaded || client.player == nullptr ||
+            client.sceneNum != gPlayState->sceneNum || client.healthCapacity < kHeartUnits) {
+            continue;
+        }
+
+        if (!setup) {
+            setup = true;
+            CoopHearts_Setup();
+        }
+
+        // Just above the name tag (which sits 16 units over the highest of position / focus point)
+        Actor* actor = &client.player->actor;
+        float y = actor->world.pos.y;
+        if (actor->flags & ACTOR_FLAG_ATTENTION_ENABLED) {
+            y = std::max(y, actor->focus.pos.y);
+        }
+        CoopHearts_DrawRow(client, y + 16.0f + 20.0f, sHeartQuad);
+    }
+}
+
+} // namespace Coop
+
+static void CoopHearts_Setup() {
+    GraphicsContext* gfxCtx = gPlayState->state.gfxCtx;
+    OPEN_DISPS(gfxCtx);
+    POLY_XLU_DISP = Gfx_SetupDL_39(POLY_XLU_DISP);
+    gSPClearGeometryMode(POLY_XLU_DISP++, G_ZBUFFER); // visible through walls while the button is held
+    gDPSetAlphaCompare(POLY_XLU_DISP++, G_AC_NONE);
+    CLOSE_DISPS(gfxCtx);
+}
+
+static void CoopHearts_DrawRow(const AnchorClient& client, float baseY, Vtx* quad) {
+    using namespace CoopCore;
     HeartLayout layout = LayoutHearts(client.health, client.healthCapacity);
     if (layout.total <= 0) {
         return;
@@ -1346,7 +1409,7 @@ void DrawOneHeartRow(const AnchorClient& client, float baseY) {
         gDPLoadTextureBlock(POLY_XLU_DISP++, texture, G_IM_FMT_IA, G_IM_SIZ_8b, 16, 16, 0,
                             G_TX_NOMIRROR | G_TX_CLAMP, G_TX_NOMIRROR | G_TX_CLAMP, G_TX_NOMASK, G_TX_NOMASK,
                             G_TX_NOLOD, G_TX_NOLOD);
-        gSPVertex(POLY_XLU_DISP++, (uintptr_t)sHeartQuad, 4, 0);
+        gSPVertex(POLY_XLU_DISP++, (uintptr_t)quad, 4, 0);
         gSP1Quadrangle(POLY_XLU_DISP++, 0, 2, 3, 1, 0);
         gSPPopMatrix(POLY_XLU_DISP++, G_MTX_MODELVIEW);
 
@@ -1354,58 +1417,6 @@ void DrawOneHeartRow(const AnchorClient& client, float baseY) {
     }
     CLOSE_DISPS(gfxCtx);
 }
-
-} // namespace
-
-// Once per frame (OnGameFrameUpdate): is the button down? Keeps the hearts visible for a moment.
-void TickHeartsButton() {
-    if (Anchor::Instance == nullptr || gPlayState == nullptr) {
-        return;
-    }
-    sHeartsVisibleUntil = HeartsVisibleUntil(HeartsButtonDown(), NowMs(), sHeartsVisibleUntil);
-}
-
-// At the end of the world drawing (OnPlayDrawEnd)
-void DrawPartnerHearts() {
-    Anchor* anchor = Anchor::Instance;
-    if (anchor == nullptr || gPlayState == nullptr || !anchor->IsSaveLoaded() || NowMs() > sHeartsVisibleUntil) {
-        return;
-    }
-
-    if (!sHeartQuadReady) {
-        std::memset(sHeartQuad, 0, sizeof(sHeartQuad));
-        Ship_CreateQuadVertexGroup(sHeartQuad, 0, 0, 16, 16, 0);
-        sHeartQuadReady = true;
-    }
-
-    bool setup = false;
-    for (auto& [clientId, client] : anchor->clients) {
-        if (client.self || !client.online || !client.isSaveLoaded || client.player == nullptr ||
-            client.sceneNum != gPlayState->sceneNum || client.healthCapacity < kHeartUnits) {
-            continue;
-        }
-
-        if (!setup) {
-            setup = true;
-            GraphicsContext* gfxCtx = gPlayState->state.gfxCtx;
-            OPEN_DISPS(gfxCtx);
-            POLY_XLU_DISP = Gfx_SetupDL_39(POLY_XLU_DISP);
-            gSPClearGeometryMode(POLY_XLU_DISP++, G_ZBUFFER); // visible through walls while the button is held
-            gDPSetAlphaCompare(POLY_XLU_DISP++, G_AC_NONE);
-            CLOSE_DISPS(gfxCtx);
-        }
-
-        // Just above the name tag (which sits 16 units over the highest of position / focus point)
-        Actor* actor = &client.player->actor;
-        float y = actor->world.pos.y;
-        if (actor->flags & ACTOR_FLAG_ATTENTION_ENABLED) {
-            y = std::max(y, actor->focus.pos.y);
-        }
-        DrawOneHeartRow(client, y + 16.0f + 20.0f);
-    }
-}
-
-} // namespace Coop
 
 // MARK: - Hook registration
 
