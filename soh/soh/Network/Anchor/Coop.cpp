@@ -1,0 +1,709 @@
+#include "Coop.h"
+#include "Anchor.h"
+
+#include <algorithm>
+#include <cfloat>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <mutex>
+#include <set>
+
+#include <ship/Context.h>
+
+#include "soh/Enhancements/game-interactor/GameInteractor.h"
+#include "soh/Enhancements/game-interactor/GameInteractor_Hooks.h"
+#include "soh/ObjectExtension/ActorListIndex.h"
+
+extern "C" {
+#include "macros.h"
+#include "variables.h"
+#include "functions.h"
+extern PlayState* gPlayState;
+}
+
+namespace Coop {
+
+using namespace CoopCore;
+
+namespace {
+
+constexpr int kFakeSlots = 24;        // injected hits per frame (extra ones wait for the next frame)
+constexpr int kMaxSentPerFrame = 24;  // outgoing damage packets per frame
+
+std::recursive_mutex sMutex;
+DeadKeySet sAnnounced;  // defeats already communicated (sent or received) for the current incarnation of the enemy
+DeadKeySet sRemoteDead; // defeats the partner reported for enemies that are not loaded here (yet)
+std::vector<HitEvent> sHits;
+std::vector<KillEvent> sKills;
+std::vector<Actor*> sLethalTargets; // enemies hit with a forced-lethal hit this frame (only valid within one frame)
+Stats sStats;
+EventLog sLog;
+
+// Stand-in for the remote player's weapon. Remote hits are injected as if this collider had touched the enemy.
+ColliderInfo sFakeAtInfo[kFakeSlots];
+Collider sFakeAtCollider;
+int sFakeSlot = 0;
+int sSentThisFrame = 0;
+
+// MARK: - Logging (menu list + spdlog + coop-log.txt next to the config, so a test can be diagnosed afterwards)
+
+void AppendToFile(const char* line) {
+    static std::ofstream file;
+    static bool tried = false;
+    static size_t written = 0;
+
+    if (!tried) {
+        tried = true;
+        try {
+            auto path = Ship::Context::GetPathRelativeToAppDirectory("coop-log.txt");
+            file.open(path, std::ios::out | std::ios::app);
+            if (file.is_open()) {
+                file << "=== co-op session start (protocol " << Anchor::clientVersion << ") ===\n";
+            }
+        } catch (...) {
+        }
+    }
+
+    if (!file.is_open() || written > (1u << 20)) {
+        return;
+    }
+
+    file << line << "\n";
+    file.flush();
+    written += std::strlen(line) + 1;
+}
+
+void CoopLog(const char* fmt, ...) {
+    char message[240];
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(message, sizeof(message), fmt, args);
+    va_end(args);
+
+    unsigned frame = gPlayState != nullptr ? static_cast<unsigned>(gPlayState->gameplayFrames) : 0u;
+    char line[280];
+    std::snprintf(line, sizeof(line), "f%u %s", frame, message);
+
+    sLog.Add(line);
+    SPDLOG_INFO("[Coop] {}", line);
+    AppendToFile(line);
+}
+
+// MARK: - Helpers
+
+bool SyncEnabled() {
+    Anchor* anchor = Anchor::Instance;
+    return anchor != nullptr && anchor->isConnected && ShareEnabled() && gPlayState != nullptr &&
+           anchor->IsSaveLoaded();
+}
+
+bool IsCombatant(const Actor* actor) {
+    return actor != nullptr && (actor->category == ACTORCAT_ENEMY || actor->category == ACTORCAT_BOSS);
+}
+
+ActorKey MakeKey(const Actor* actor) {
+    ActorKey key;
+    if (actor == nullptr || gPlayState == nullptr) {
+        return key;
+    }
+    key.scene = gPlayState->sceneNum;
+    key.room = actor->room;
+    key.actorId = actor->id;
+    key.index = GetActorListIndex(actor);
+    return key;
+}
+
+// Finds the live local copy of an enemy / boss.
+Actor* FindActor(const ActorKey& key) {
+    if (gPlayState == nullptr || gPlayState->sceneNum != key.scene) {
+        return nullptr;
+    }
+
+    const int categories[2] = { ACTORCAT_ENEMY, ACTORCAT_BOSS };
+    for (int category : categories) {
+        for (Actor* actor = gPlayState->actorCtx.actorLists[category].head; actor != nullptr; actor = actor->next) {
+            if (actor->update == nullptr) {
+                continue; // already killed
+            }
+            if (actor->id != key.actorId || actor->room != key.room) {
+                continue;
+            }
+            if (GetActorListIndex(actor) != key.index) {
+                continue;
+            }
+            return actor;
+        }
+    }
+    return nullptr;
+}
+
+bool IsInjectedInfo(const ColliderInfo* info) {
+    return info >= &sFakeAtInfo[0] && info < &sFakeAtInfo[kFakeSlots];
+}
+
+int ElementIndexOf(Collider* collider, ColliderInfo* info) {
+    if (collider->shape == COLSHAPE_JNTSPH) {
+        ColliderJntSph* jntSph = (ColliderJntSph*)collider;
+        for (int i = 0; jntSph->elements != nullptr && i < jntSph->count; i++) {
+            if (&jntSph->elements[i].info == info) {
+                return i;
+            }
+        }
+    } else if (collider->shape == COLSHAPE_TRIS) {
+        ColliderTris* tris = (ColliderTris*)collider;
+        for (int i = 0; tris->elements != nullptr && i < tris->count; i++) {
+            if (&tris->elements[i].info == info) {
+                return i;
+            }
+        }
+    }
+    return 0;
+}
+
+// Returns the element to hit: the requested one if it can be hit, else the first element that can.
+ColliderInfo* SelectElement(Collider* collider, int elem) {
+    switch (collider->shape) {
+        case COLSHAPE_JNTSPH: {
+            ColliderJntSph* jntSph = (ColliderJntSph*)collider;
+            if (jntSph->elements == nullptr || jntSph->count <= 0) {
+                return nullptr;
+            }
+            int wanted = (elem >= 0 && elem < jntSph->count) ? elem : 0;
+            if (jntSph->elements[wanted].info.bumperFlags & BUMP_ON) {
+                return &jntSph->elements[wanted].info;
+            }
+            for (int i = 0; i < jntSph->count; i++) {
+                if (jntSph->elements[i].info.bumperFlags & BUMP_ON) {
+                    return &jntSph->elements[i].info;
+                }
+            }
+            return nullptr;
+        }
+        case COLSHAPE_CYLINDER: {
+            ColliderCylinder* cylinder = (ColliderCylinder*)collider;
+            return (cylinder->info.bumperFlags & BUMP_ON) ? &cylinder->info : nullptr;
+        }
+        case COLSHAPE_TRIS: {
+            ColliderTris* tris = (ColliderTris*)collider;
+            if (tris->elements == nullptr || tris->count <= 0) {
+                return nullptr;
+            }
+            int wanted = (elem >= 0 && elem < tris->count) ? elem : 0;
+            if (tris->elements[wanted].info.bumperFlags & BUMP_ON) {
+                return &tris->elements[wanted].info;
+            }
+            for (int i = 0; i < tris->count; i++) {
+                if (tris->elements[i].info.bumperFlags & BUMP_ON) {
+                    return &tris->elements[i].info;
+                }
+            }
+            return nullptr;
+        }
+        case COLSHAPE_QUAD: {
+            ColliderQuad* quad = (ColliderQuad*)collider;
+            return (quad->info.bumperFlags & BUMP_ON) ? &quad->info : nullptr;
+        }
+        default:
+            return nullptr;
+    }
+}
+
+// The ordinal-th AC collider registered this frame by `target` (registration order matches on every device).
+Collider* FindAcCollider(Actor* target, int ordinal) {
+    CollisionCheckContext* ctx = &gPlayState->colChkCtx;
+    Collider* first = nullptr;
+    int seen = 0;
+
+    for (int i = 0; i < ctx->colACCount; i++) {
+        Collider* collider = ctx->colAC[i];
+        if (collider == nullptr || collider->actor != target || !(collider->acFlags & AC_ON)) {
+            continue;
+        }
+        if (first == nullptr) {
+            first = collider;
+        }
+        if (seen == ordinal) {
+            return collider;
+        }
+        seen++;
+    }
+    return first;
+}
+
+// Makes the enemy's collider look like it was just touched by an attack with the given damage type, exactly like
+// CollisionCheck_SetATvsAC would have. CollisionCheck_Damage (which runs right after stage 0) then turns that into
+// damage using the enemy's own damage table, and the enemy reacts through its normal code (recoil, effects, death).
+HitResult InjectHit(Actor* target, const HitEvent& hit, bool lethal) {
+    uint32_t dmgFlags = lethal ? static_cast<uint32_t>(DMG_SLASH_MASTER) : hit.dmgFlags;
+    if (dmgFlags == 0) {
+        return HitResult::Applied; // malformed (the damage table lookup would read out of bounds): drop it
+    }
+    if (sFakeSlot >= kFakeSlots) {
+        return HitResult::Retry;
+    }
+
+    Collider* collider = FindAcCollider(target, hit.col);
+    if (collider == nullptr) {
+        return HitResult::Retry; // collider not registered this frame (enemy invulnerable / not updating)
+    }
+
+    ColliderInfo* info = SelectElement(collider, hit.elem);
+    if (info == nullptr || (info->bumperFlags & BUMP_HIT)) {
+        return HitResult::Retry; // nothing to hit, or this element was already hit this frame
+    }
+
+    Player* localPlayer = GET_PLAYER(gPlayState);
+    Actor* attacker = localPlayer != nullptr ? &localPlayer->actor : nullptr;
+
+    ColliderInfo* atInfo = &sFakeAtInfo[sFakeSlot++];
+    std::memset(atInfo, 0, sizeof(*atInfo));
+    atInfo->toucher.dmgFlags = dmgFlags;
+    atInfo->toucher.effect = hit.effect;
+    atInfo->toucher.damage = lethal ? std::max<uint8_t>(hit.damage, 8) : hit.damage;
+    atInfo->toucherFlags = TOUCH_ON | TOUCH_HIT;
+
+    sFakeAtCollider.actor = attacker;
+    sFakeAtCollider.atFlags = AT_ON | AT_HIT | AT_TYPE_PLAYER;
+    sFakeAtCollider.colType = COLTYPE_NONE;
+    sFakeAtCollider.shape = COLSHAPE_QUAD;
+
+    collider->acFlags |= AC_HIT;
+    collider->ac = attacker;
+    info->acHit = &sFakeAtCollider;
+    info->acHitInfo = atInfo;
+    info->bumperFlags |= BUMP_HIT;
+    info->bumper.hitPos.x = static_cast<s16>(target->world.pos.x);
+    info->bumper.hitPos.y = static_cast<s16>(target->world.pos.y);
+    info->bumper.hitPos.z = static_cast<s16>(target->world.pos.z);
+    target->colChkInfo.acHitEffect = atInfo->toucher.effect;
+
+    if (lethal) {
+        sLethalTargets.push_back(target);
+    }
+    return HitResult::Applied;
+}
+
+} // namespace
+
+// MARK: - Public API
+
+bool ShareEnabled() {
+    return CVarGetInteger(CVAR_REMOTE_ANCHOR("Coop.ShareCombat"), 1) != 0;
+}
+
+bool TargetingEnabled() {
+    return CVarGetInteger(CVAR_REMOTE_ANCHOR("Coop.EnemiesTargetBoth"), 0) != 0;
+}
+
+void Reset() {
+    std::lock_guard<std::recursive_mutex> lock(sMutex);
+    sAnnounced.Clear();
+    sRemoteDead.Clear();
+    sHits.clear();
+    sKills.clear();
+    sLethalTargets.clear();
+}
+
+const Stats& GetStats() {
+    return sStats;
+}
+
+std::vector<std::string> GetLogLines() {
+    return sLog.Snapshot();
+}
+
+// MARK: - Sending (local events -> partner)
+
+// Called from CollisionCheck_ApplyDamage for every AC element that was charged damage.
+void OnLocalDamage(void* colliderPtr, void* infoPtr, float damage) {
+    if (!SyncEnabled()) {
+        return;
+    }
+
+    Collider* collider = static_cast<Collider*>(colliderPtr);
+    ColliderInfo* info = static_cast<ColliderInfo*>(infoPtr);
+    if (collider == nullptr || info == nullptr || !IsCombatant(collider->actor)) {
+        return;
+    }
+
+    ColliderInfo* atInfo = info->acHitInfo;
+    Collider* atCollider = info->acHit;
+    if (atInfo == nullptr || atCollider == nullptr) {
+        return;
+    }
+
+    // Hits that we injected ourselves (coming from the partner) must not be sent back
+    if (IsInjectedInfo(atInfo)) {
+        return;
+    }
+
+    // Only attacks that exist once in the whole co-op session are shared: the local player's own attacks (sword,
+    // arrows, bombs, magic, ...), which are the ones with the player alignment. Anything an enemy does (or any
+    // scenery) is simulated on both devices already, so sharing it would double the damage.
+    if (!(atCollider->atFlags & AT_TYPE_PLAYER) || IsCombatant(atCollider->actor)) {
+        return;
+    }
+
+    if (atInfo->toucher.dmgFlags == 0) {
+        return;
+    }
+
+    Actor* target = collider->actor;
+    if (damage <= 0.0f && target->colChkInfo.damageEffect == 0) {
+        return; // the hit did nothing (e.g. the enemy is immune to this attack)
+    }
+
+    ActorKey key = MakeKey(target);
+    if (!key.IsValid()) {
+        return; // enemies created while playing (index -1) are not identifiable across devices
+    }
+
+    if (sSentThisFrame >= kMaxSentPerFrame) {
+        return;
+    }
+    sSentThisFrame++;
+
+    // Which AC collider of that actor was it (registration order)
+    int ordinal = 0;
+    CollisionCheckContext* ctx = &gPlayState->colChkCtx;
+    for (int i = 0; i < ctx->colACCount; i++) {
+        Collider* other = ctx->colAC[i];
+        if (other == collider) {
+            break;
+        }
+        if (other != nullptr && other->actor == target && (other->acFlags & AC_ON)) {
+            ordinal++;
+        }
+    }
+
+    HitEvent hit;
+    hit.key = key;
+    hit.col = ordinal;
+    hit.elem = ElementIndexOf(collider, info);
+    hit.dmgFlags = atInfo->toucher.dmgFlags;
+    hit.effect = atInfo->toucher.effect;
+    hit.damage = atInfo->toucher.damage;
+
+    Anchor::Instance->SendPacket_ActorDamage(hit);
+    sStats.hitsSent++;
+    CoopLog("sent hit %s col=%d elem=%d flags=%08X dmg=%u", key.ToString().c_str(), hit.col, hit.elem,
+            static_cast<unsigned>(hit.dmgFlags), static_cast<unsigned>(hit.damage));
+}
+
+// Called from the enemy-specific death code (OnEnemyDefeat / OnBossDefeat).
+void OnLocalDefeat(void* actorPtr) {
+    if (!SyncEnabled()) {
+        return;
+    }
+
+    Actor* actor = static_cast<Actor*>(actorPtr);
+    if (!IsCombatant(actor)) {
+        return;
+    }
+
+    ActorKey key = MakeKey(actor);
+    if (!key.IsValid()) {
+        return;
+    }
+
+    std::lock_guard<std::recursive_mutex> lock(sMutex);
+    if (!sAnnounced.Add(key)) {
+        return; // already communicated (or the partner is the one who told us)
+    }
+
+    KillEvent kill;
+    kill.key = key;
+    kill.isBoss = actor->category == ACTORCAT_BOSS;
+    Anchor::Instance->SendPacket_ActorDefeated(kill);
+    sStats.killsSent++;
+    CoopLog("sent defeat %s%s", key.ToString().c_str(), kill.isBoss ? " (boss)" : "");
+}
+
+// MARK: - Receiving (partner events -> local world)
+
+void HandleRemoteDamage(const nlohmann::json& payload) {
+    HitEvent hit;
+    if (!Json::HitFromJson(payload, hit)) {
+        sStats.badPackets++;
+        SPDLOG_WARN("[Coop] malformed ACTOR_DAMAGE packet ignored");
+        return;
+    }
+    if (payload.contains("clientId") && payload.at("clientId").is_number_unsigned()) {
+        hit.fromClientId = payload.at("clientId").get<uint32_t>();
+    }
+
+    sStats.hitsReceived++;
+    if (!SyncEnabled() || hit.key.scene != gPlayState->sceneNum) {
+        return;
+    }
+
+    std::lock_guard<std::recursive_mutex> lock(sMutex);
+    if (PushBounded(sHits, hit, kMaxPendingHits)) {
+        SPDLOG_WARN("[Coop] pending hit queue full, dropped the oldest");
+    }
+    CoopLog("recv hit from #%u %s flags=%08X dmg=%u", static_cast<unsigned>(hit.fromClientId),
+            hit.key.ToString().c_str(), static_cast<unsigned>(hit.dmgFlags), static_cast<unsigned>(hit.damage));
+}
+
+void HandleRemoteDefeated(const nlohmann::json& payload) {
+    KillEvent kill;
+    if (!Json::KillFromJson(payload, kill)) {
+        sStats.badPackets++;
+        SPDLOG_WARN("[Coop] malformed ACTOR_DEFEATED packet ignored");
+        return;
+    }
+    if (payload.contains("clientId") && payload.at("clientId").is_number_unsigned()) {
+        kill.fromClientId = payload.at("clientId").get<uint32_t>();
+    }
+
+    sStats.killsReceived++;
+    if (!SyncEnabled()) {
+        return;
+    }
+
+    std::lock_guard<std::recursive_mutex> lock(sMutex);
+    if (!sAnnounced.Add(kill.key)) {
+        CoopLog("recv defeat %s (already known)", kill.key.ToString().c_str());
+        return;
+    }
+
+    if (kill.key.scene == gPlayState->sceneNum) {
+        if (FindActor(kill.key) != nullptr) {
+            PushBounded(sKills, kill, kMaxPendingKills);
+            CoopLog("recv defeat from #%u %s%s -> making the local copy die", static_cast<unsigned>(kill.fromClientId),
+                    kill.key.ToString().c_str(), kill.isBoss ? " (boss)" : "");
+            return;
+        }
+        if (kill.key.room == gPlayState->roomCtx.curRoom.num) {
+            CoopLog("recv defeat %s (local copy already gone)", kill.key.ToString().c_str());
+            return;
+        }
+    }
+
+    // The enemy is not loaded here (other room / scene). If it spawns later, remove it then. Bosses are left to the
+    // regular flag sync of Anchor (their defeat flags), they are never removed silently.
+    if (!kill.isBoss) {
+        sRemoteDead.Add(kill.key);
+        CoopLog("recv defeat %s (not loaded here, remembered)", kill.key.ToString().c_str());
+    }
+}
+
+// MARK: - Frame processing
+
+// Stage 0: before CollisionCheck_Damage. Replays pending remote hits / defeats into the enemies' colliders.
+// Stage 1: after it. Forces lethal damage for the enemies that must die.
+void OnCollisionStage(int32_t stage) {
+    if (gPlayState == nullptr) {
+        return;
+    }
+
+    std::lock_guard<std::recursive_mutex> lock(sMutex);
+
+    if (stage == 1) {
+        for (Actor* actor : sLethalTargets) {
+            if (actor == nullptr || actor->update == nullptr) {
+                continue;
+            }
+            if (actor->colChkInfo.damage < actor->colChkInfo.health) {
+                actor->colChkInfo.damage = actor->colChkInfo.health;
+            }
+            actor->colChkInfo.damageEffect = 0;
+        }
+        sLethalTargets.clear();
+        return;
+    }
+
+    // stage 0
+    sFakeSlot = 0;
+    sSentThisFrame = 0;
+    sLethalTargets.clear();
+
+    if (!SyncEnabled()) {
+        sHits.clear();
+        sKills.clear();
+        return;
+    }
+
+    // Defeats first: they use the lethal override and the fake-hit slots
+    KillProcessStats killStats = ProcessKills(sKills, [&](KillEvent& kill, KillAction action) {
+        Actor* actor = FindActor(kill.key);
+        if (actor == nullptr) {
+            return KillStep::Gone;
+        }
+        if (actor->colChkInfo.health == 0) {
+            return KillStep::Gone; // already dying through its own death sequence
+        }
+        if (action == KillAction::ForceKill) {
+            CoopLog("defeat %s did not die by itself, removing it", kill.key.ToString().c_str());
+            Actor_Kill(actor);
+            return KillStep::Forced;
+        }
+
+        HitEvent lethal;
+        lethal.key = kill.key;
+        lethal.damage = 8;
+        InjectHit(actor, lethal, true);
+        return KillStep::Working;
+    });
+    sStats.killsDone += killStats.done;
+    sStats.killsForced += killStats.forced;
+    sStats.killsGaveUp += killStats.gaveUp;
+    if (killStats.gaveUp > 0) {
+        CoopLog("gave up making %d enemy/boss copies die", killStats.gaveUp);
+    }
+
+    HitProcessStats hitStats = ProcessHits(sHits, [&](HitEvent& hit) {
+        Actor* actor = FindActor(hit.key);
+        if (actor == nullptr) {
+            return HitResult::NotFound;
+        }
+        return InjectHit(actor, hit, false);
+    });
+    sStats.hitsApplied += hitStats.applied;
+    sStats.hitsExpired += hitStats.expired;
+    if (hitStats.applied > 0) {
+        CoopLog("applied %d remote hit(s)", hitStats.applied);
+    }
+    if (hitStats.expired > 0) {
+        CoopLog("%d remote hit(s) expired (enemy missing or collider never ready)", hitStats.expired);
+    }
+}
+
+// Called right after a room's actors were spawned (the setup actor indices are valid by now).
+void OnSceneSpawnActors() {
+    if (!SyncEnabled()) {
+        return;
+    }
+
+    std::lock_guard<std::recursive_mutex> lock(sMutex);
+
+    // Keep bookkeeping only for scenes somebody is in
+    std::set<int32_t> keepScenes;
+    keepScenes.insert(gPlayState->sceneNum);
+    for (auto& [clientId, client] : Anchor::Instance->clients) {
+        if (client.online && client.isSaveLoaded) {
+            keepScenes.insert(client.sceneNum);
+        }
+    }
+    sAnnounced.PurgeScenesExcept(keepScenes);
+    sRemoteDead.PurgeScenesExcept(keepScenes);
+
+    int keyedEnemies = 0;
+    int keyedBosses = 0;
+    int unkeyed = 0;
+
+    const int categories[2] = { ACTORCAT_ENEMY, ACTORCAT_BOSS };
+    for (int category : categories) {
+        for (Actor* actor = gPlayState->actorCtx.actorLists[category].head; actor != nullptr; actor = actor->next) {
+            if (actor->update == nullptr) {
+                continue;
+            }
+            ActorKey key = MakeKey(actor);
+            if (!key.IsValid()) {
+                unkeyed++;
+                continue;
+            }
+
+            // Written to coop-log.txt only: lets two devices' logs be compared to confirm they agree on the keys
+            if (keyedEnemies + keyedBosses < 60) {
+                std::string keyLine = "  key " + key.ToString();
+                AppendToFile(keyLine.c_str());
+            }
+            if (category == ACTORCAT_ENEMY) {
+                keyedEnemies++;
+            } else {
+                keyedBosses++;
+            }
+
+            // The partner already defeated this one while we were somewhere else: it does not appear
+            if (category == ACTORCAT_ENEMY && sRemoteDead.Remove(key)) {
+                sAnnounced.Add(key);
+                Actor_Kill(actor);
+                sStats.presetDead++;
+                CoopLog("enemy %s was already defeated by the partner, removed", key.ToString().c_str());
+                continue;
+            }
+
+            // A fresh incarnation of the enemy: its next defeat must be announced again
+            sAnnounced.Remove(key);
+        }
+    }
+
+    CoopLog("room loaded: scene=%d room=%d, %d enemies + %d bosses with sync keys, %d without", gPlayState->sceneNum,
+            gPlayState->roomCtx.curRoom.num, keyedEnemies, keyedBosses, unkeyed);
+}
+
+// MARK: - Stage 2: enemies chase the closest of the two Links
+
+void* EnemyTargetOverride(void* enemyPtr, void* localPlayerPtr) {
+    if (!TargetingEnabled()) {
+        return nullptr;
+    }
+
+    Anchor* anchor = Anchor::Instance;
+    Actor* enemy = static_cast<Actor*>(enemyPtr);
+    Actor* localActor = static_cast<Actor*>(localPlayerPtr);
+    if (anchor == nullptr || !anchor->isConnected || gPlayState == nullptr || enemy == nullptr ||
+        localActor == nullptr) {
+        return nullptr;
+    }
+
+    // Leave the enemies alone while the local player is in a cutscene / dead: scripted behaviour must not change
+    Player* localPlayer = reinterpret_cast<Player*>(localActor);
+    if (localPlayer->stateFlags1 & (PLAYER_STATE1_DEAD | PLAYER_STATE1_IN_CUTSCENE | PLAYER_STATE1_TALKING)) {
+        return nullptr;
+    }
+
+    auto distSq = [](const Actor* a, const Actor* b) {
+        float dx = a->world.pos.x - b->world.pos.x;
+        float dy = a->world.pos.y - b->world.pos.y;
+        float dz = a->world.pos.z - b->world.pos.z;
+        return dx * dx + dy * dy + dz * dz;
+    };
+
+    Actor* best = nullptr;
+    float bestSq = FLT_MAX;
+    for (auto& [clientId, client] : anchor->clients) {
+        if (client.self || !client.online || !client.isSaveLoaded || client.sceneNum != gPlayState->sceneNum) {
+            continue;
+        }
+        Player* remote = client.player;
+        if (remote == nullptr || remote->actor.update == nullptr) {
+            continue;
+        }
+        if (remote->actor.world.pos.y < -9000.0f || (remote->stateFlags1 & PLAYER_STATE1_DEAD)) {
+            continue; // parked out of sight (other room / not shown) or dead
+        }
+        float sq = distSq(enemy, &remote->actor);
+        if (sq < bestSq) {
+            best = &remote->actor;
+            bestSq = sq;
+        }
+    }
+
+    if (best == nullptr || !PreferRemoteTarget(distSq(enemy, localActor), bestSq)) {
+        return nullptr;
+    }
+
+    sStats.targetSwaps++;
+    return best;
+}
+
+} // namespace Coop
+
+// MARK: - Hook registration
+
+// Called at the end of Anchor::RegisterHooks, which runs whenever the connection state changes. The conditions are
+// re-evaluated each time, so every hook below disappears when Anchor is disconnected.
+void Anchor::RegisterCoopHooks() {
+    COND_HOOK(OnCollisionDamage, isConnected,
+              [](void* collider, void* info, float damage) { Coop::OnLocalDamage(collider, info, damage); });
+    COND_HOOK(OnCollisionStage, isConnected, [](int32_t stage) { Coop::OnCollisionStage(stage); });
+    COND_HOOK(OnEnemyDefeat, isConnected, [](void* actor) { Coop::OnLocalDefeat(actor); });
+    COND_HOOK(OnBossDefeat, isConnected, [](void* actor) { Coop::OnLocalDefeat(actor); });
+    COND_HOOK(OnSceneSpawnActors, isConnected, []() { Coop::OnSceneSpawnActors(); });
+
+    GameInteractor_SetActorTargetOverride(isConnected ? &Coop::EnemyTargetOverride : nullptr);
+}

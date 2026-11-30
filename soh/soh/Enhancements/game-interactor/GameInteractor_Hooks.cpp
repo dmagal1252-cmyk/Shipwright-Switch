@@ -207,6 +207,27 @@ void GameInteractor_ExecuteOnBossDefeat(void* actor) {
     GameInteractor::Instance->ExecuteHooksForFilter<GameInteractor::OnBossDefeat>(actor);
 }
 
+void GameInteractor_ExecuteOnCollisionDamage(void* collider, void* info, float damage) {
+    GameInteractor::Instance->ExecuteHooks<GameInteractor::OnCollisionDamage>(collider, info, damage);
+}
+
+void GameInteractor_ExecuteOnCollisionStage(int32_t stage) {
+    GameInteractor::Instance->ExecuteHooks<GameInteractor::OnCollisionStage>(stage);
+}
+
+static void* (*sActorTargetOverrideFn)(void* actor, void* localPlayerActor) = nullptr;
+
+void GameInteractor_SetActorTargetOverride(void* (*fn)(void* actor, void* localPlayerActor)) {
+    sActorTargetOverrideFn = fn;
+}
+
+void* GameInteractor_GetActorTargetOverride(void* actor, void* localPlayerActor) {
+    if (sActorTargetOverrideFn == nullptr) {
+        return nullptr;
+    }
+    return sActorTargetOverrideFn(actor, localPlayerActor);
+}
+
 void GameInteractor_ExecuteOnTimestamp(u8 item) {
     GameInteractor::Instance->ExecuteHooks<GameInteractor::OnTimestamp>(item);
 }

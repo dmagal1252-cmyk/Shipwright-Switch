@@ -2669,12 +2669,23 @@ void Actor_UpdateAll(PlayState* play, ActorContext* actorCtx) {
                     actor = actor->next;
                 }
             } else {
+                // SoH co-op: an enemy may be told to chase a remote player's actor instead of the local player
+                Actor* coopTarget = NULL;
+                Actor* targetActor = &player->actor;
+
+                if (actor->category == ACTORCAT_ENEMY) {
+                    coopTarget = (Actor*)GameInteractor_GetActorTargetOverride(actor, &player->actor);
+                    if (coopTarget != NULL) {
+                        targetActor = coopTarget;
+                    }
+                }
+
                 Math_Vec3f_Copy(&actor->prevPos, &actor->world.pos);
-                actor->xzDistToPlayer = Actor_WorldDistXZToActor(actor, &player->actor);
-                actor->yDistToPlayer = Actor_HeightDiff(actor, &player->actor);
+                actor->xzDistToPlayer = Actor_WorldDistXZToActor(actor, targetActor);
+                actor->yDistToPlayer = Actor_HeightDiff(actor, targetActor);
                 actor->xyzDistToPlayerSq = SQ(actor->xzDistToPlayer) + SQ(actor->yDistToPlayer);
 
-                actor->yawTowardsPlayer = Actor_WorldYawTowardActor(actor, &player->actor);
+                actor->yawTowardsPlayer = Actor_WorldYawTowardActor(actor, targetActor);
                 actor->flags &= ~ACTOR_FLAG_SFX_FOR_PLAYER_BODY_HIT;
 
                 if ((DECR(actor->freezeTimer) == 0) &&
@@ -2694,7 +2705,21 @@ void Actor_UpdateAll(PlayState* play, ActorContext* actorCtx) {
                         actor->colorFilterTimer--;
                     }
                     if (GameInteractor_ShouldActorUpdate(actor)) {
+                        Actor* savedPlayerHead = NULL;
+
+                        if (coopTarget != NULL) {
+                            // GET_PLAYER(play) reads the head of the player list: make it the remote player's actor
+                            // for the duration of this one enemy's update, and always restore it afterwards
+                            savedPlayerHead = actorCtx->actorLists[ACTORCAT_PLAYER].head;
+                            actorCtx->actorLists[ACTORCAT_PLAYER].head = coopTarget;
+                        }
+
                         actor->update(actor, play);
+
+                        if (coopTarget != NULL) {
+                            actorCtx->actorLists[ACTORCAT_PLAYER].head = savedPlayerHead;
+                        }
+
                         GameInteractor_ExecuteOnActorUpdate(actor);
                     }
                     func_8003F8EC(play, &play->colCtx.dyna, actor);

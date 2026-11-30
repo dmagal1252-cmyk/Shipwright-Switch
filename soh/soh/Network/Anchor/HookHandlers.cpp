@@ -559,4 +559,7 @@ void Anchor::RegisterHooks() {
     });
 
     // #endregion
+
+    // Co-op combat sharing (see Coop.cpp)
+    RegisterCoopHooks();
 }

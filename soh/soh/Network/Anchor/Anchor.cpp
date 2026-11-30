@@ -1,6 +1,7 @@
 #include <nlohmann/json.hpp>
 
 #include "Anchor.h"
+#include "Coop.h"
 #include "soh/Enhancements/nametag.h"
 #include "soh/ObjectExtension/ObjectExtension.h"
 
@@ -24,6 +25,7 @@ void Anchor::Disable() {
     Network::Disable();
 
     clients.clear();
+    Coop::Reset();
     RefreshClientActors();
 }
 
@@ -37,6 +39,7 @@ void Anchor::OnConnected() {
 }
 
 void Anchor::OnDisconnected() {
+    Coop::Reset();
     RegisterHooks();
 }
 
@@ -129,6 +132,10 @@ void Anchor::ProcessIncomingPacketQueue() {
             // packetType here is a string so we can't use a switch statement
             if (packetType == ALL_CLIENT_STATE)
                 HandlePacket_AllClientState(payload);
+            else if (packetType == ACTOR_DAMAGE)
+                HandlePacket_ActorDamage(payload);
+            else if (packetType == ACTOR_DEFEATED)
+                HandlePacket_ActorDefeated(payload);
             else if (packetType == DAMAGE_PLAYER)
                 HandlePacket_DamagePlayer(payload);
             else if (packetType == DISABLE_ANCHOR)

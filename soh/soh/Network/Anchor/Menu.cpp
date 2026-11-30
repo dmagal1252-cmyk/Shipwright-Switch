@@ -2,6 +2,7 @@
 
 #include "Anchor.h"
 #include "AnchorServer.h"
+#include "Coop.h"
 #include "soh/SohGui/SohGui.hpp"
 #include "soh/SohGui/SohMenu.h"
 #include "soh/util.h"
@@ -210,6 +211,41 @@ void AnchorMainMenu(WidgetInfo& info) {
                            "Visibility is restricted according to the Show Locations mode for the room."
                          : "Cannot show other players because the room's Show Locations mode is set to None."));
     ImGui::EndDisabled();
+
+    ImGui::Spacing();
+
+    ImGui::SeparatorText("Co-op Combat");
+
+    UIWidgets::CVarCheckbox("Share Enemy Damage & Defeat", CVAR_REMOTE_ANCHOR("Coop.ShareCombat"),
+                            UIWidgets::CheckboxOptions()
+                                .Color(THEME_COLOR)
+                                .DefaultValue(true)
+                                .Tooltip("Hits you land on an enemy or boss are replayed on your teammates' copy of "
+                                         "that enemy, and enemies you defeat die for them too. Every player in the "
+                                         "team needs a co-op build with this option on."));
+    UIWidgets::CVarCheckbox("Enemies Target Both Players (experimental)", CVAR_REMOTE_ANCHOR("Coop.EnemiesTargetBoth"),
+                            UIWidgets::CheckboxOptions()
+                                .Color(THEME_COLOR)
+                                .DefaultValue(false)
+                                .Tooltip("Enemies on your screen also chase your teammate's Link when it is clearly "
+                                         "closer than you. It only changes who they walk towards; each player still "
+                                         "takes damage from the enemies on their own screen."));
+
+    if (ImGui::TreeNode("Co-op status")) {
+        const CoopCore::Stats& coopStats = Coop::GetStats();
+        ImGui::Text("Protocol: %s", Anchor::clientVersion.c_str());
+        ImGui::Text("Hits: sent %u, received %u, applied %u, expired %u", coopStats.hitsSent, coopStats.hitsReceived,
+                    coopStats.hitsApplied, coopStats.hitsExpired);
+        ImGui::Text("Defeats: sent %u, received %u, done %u, forced %u, gave up %u", coopStats.killsSent,
+                    coopStats.killsReceived, coopStats.killsDone, coopStats.killsForced, coopStats.killsGaveUp);
+        ImGui::Text("Removed on spawn %u, target swaps %u, bad packets %u", coopStats.presetDead, coopStats.targetSwaps,
+                    coopStats.badPackets);
+        ImGui::TextDisabled("Recent events (full log: coop-log.txt in the SoH folder)");
+        for (const std::string& line : Coop::GetLogLines()) {
+            ImGui::TextUnformatted(line.c_str());
+        }
+        ImGui::TreePop();
+    }
 
     ImGui::Spacing();
 

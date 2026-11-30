@@ -3,6 +3,7 @@
 #ifdef __cplusplus
 
 #include "soh/Network/Network.h"
+#include "CoopCore.hpp"
 #include <libultraship/bridge/consolevariablebridge.h>
 #include <ship/window/gui/GuiWindow.h>
 #include <spdlog/spdlog.h>
@@ -85,9 +86,12 @@ class Anchor : public Network {
     nlohmann::json PrepClientState();
     nlohmann::json PrepRoomState();
     void RegisterHooks();
+    void RegisterCoopHooks();
     void RefreshClientActors();
     void SetDummyPlayerClientId(const Actor* actor, uint32_t clientId);
 
+    void HandlePacket_ActorDamage(nlohmann::json payload);
+    void HandlePacket_ActorDefeated(nlohmann::json payload);
     void HandlePacket_AllClientState(nlohmann::json payload);
     void HandlePacket_ConsumeAdultTradeItem(nlohmann::json payload);
     void HandlePacket_DamagePlayer(nlohmann::json payload);
@@ -120,6 +124,8 @@ class Anchor : public Network {
 #endif
 
     // Packet types //
+    inline static const std::string ACTOR_DAMAGE = "ACTOR_DAMAGE";       // co-op: a hit on an enemy / boss
+    inline static const std::string ACTOR_DEFEATED = "ACTOR_DEFEATED";   // co-op: an enemy / boss was defeated
     inline static const std::string ALL_CLIENT_STATE = "ALL_CLIENT_STATE";
     inline static const std::string DAMAGE_PLAYER = "DAMAGE_PLAYER";
     inline static const std::string DISABLE_ANCHOR = "DISABLE_ANCHOR";
@@ -160,6 +166,8 @@ class Anchor : public Network {
     bool CanTeleportTo(uint32_t clientId);
     uint32_t GetDummyPlayerClientId(const Actor* actor);
 
+    void SendPacket_ActorDamage(const CoopCore::HitEvent& hit);
+    void SendPacket_ActorDefeated(const CoopCore::KillEvent& kill);
     void SendPacket_ClearTeamState(std::string teamId);
     void SendPacket_DamagePlayer(u32 clientId, u8 damageEffect, u8 damage);
     void SendPacket_EntranceDiscovered(u16 entranceIndex);

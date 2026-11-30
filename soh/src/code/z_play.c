@@ -1158,7 +1158,11 @@ void Play_Update(PlayState* play) {
                     CollisionCheck_OC(play, &play->colChkCtx);
 
                     PLAY_LOG(3624);
+                    // SoH co-op: stage 0 lets the Anchor layer inject remote hits into enemy colliders,
+                    // stage 1 lets it adjust the damage that was just computed
+                    GameInteractor_ExecuteOnCollisionStage(0);
                     CollisionCheck_Damage(play, &play->colChkCtx);
+                    GameInteractor_ExecuteOnCollisionStage(1);
 
                     PLAY_LOG(3631);
                     CollisionCheck_ClearContext(play, &play->colChkCtx);

@@ -43,6 +43,12 @@ bool GameInteractor_ShouldActorDestroy(void* actor);
 void GameInteractor_ExecuteOnActorDestroy(void* actor);
 void GameInteractor_ExecuteOnEnemyDefeat(void* actor);
 void GameInteractor_ExecuteOnBossDefeat(void* actor);
+void GameInteractor_ExecuteOnCollisionDamage(void* collider, void* info, float damage);
+void GameInteractor_ExecuteOnCollisionStage(int32_t stage);
+// Co-op: lets the network layer redirect an enemy's idea of "the player" (a remote player's actor) for one update.
+// The callback returns the Actor* to target instead of the local player, or NULL to keep the local player.
+void GameInteractor_SetActorTargetOverride(void* (*fn)(void* actor, void* localPlayerActor));
+void* GameInteractor_GetActorTargetOverride(void* actor, void* localPlayerActor);
 void GameInteractor_ExecuteOnTimestamp(u8 item);
 void GameInteractor_ExecuteOnPlayerBonk();
 void GameInteractor_ExecuteOnPlayerSetModels(Player* player, u8 modelGroup);

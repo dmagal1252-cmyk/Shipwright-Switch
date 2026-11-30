@@ -43,6 +43,12 @@ DEFINE_HOOK(ShouldActorDestroy, (void* actor, bool* result));
 DEFINE_HOOK(OnActorDestroy, (void* actor));
 DEFINE_HOOK(OnEnemyDefeat, (void* actor));
 DEFINE_HOOK(OnBossDefeat, (void* actor));
+// Fires from CollisionCheck_ApplyDamage once an AC collider has been charged damage by an AT collider.
+// collider: Collider*, info: ColliderInfo* of the element that was hit (info->acHitInfo is the attacker's element).
+DEFINE_HOOK(OnCollisionDamage, (void* collider, void* info, float damage));
+// Fires in Play_Update around CollisionCheck_Damage. stage 0 = after AT/OC and before damage is applied,
+// stage 1 = right after damage was applied (collider lists are still populated in both).
+DEFINE_HOOK(OnCollisionStage, (int32_t stage));
 DEFINE_HOOK(OnTimestamp, (u8 item));
 DEFINE_HOOK(OnPlayerBonk, ());
 DEFINE_HOOK(OnPlayerSetModels, (Player * player, u8 modelGroup));
