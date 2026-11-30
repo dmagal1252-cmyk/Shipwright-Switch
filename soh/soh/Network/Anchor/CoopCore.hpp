@@ -103,6 +103,7 @@ struct Stats {
     uint32_t bottleApplied = 0;
     uint32_t bottleIgnored = 0;   // partner's change that did not fit our bottles (nothing to empty / no free bottle)
     uint32_t bottleCollapsed = 0; // the same bottle got by both players at once, counted once
+    uint32_t otherAgeIgnored = 0; // combat / position packets ignored because the sender is in another time (Link age)
     uint32_t flagsCaught = 0;     // quest flags the safety net found set without the hooks noticing, and sent
     uint32_t savesBackedUp = 0;   // copies of the save file made before a co-op session could change it
     uint32_t statesSent = 0;     // ACTOR_STATE packets sent (this device owned the room's enemies)

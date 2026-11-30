@@ -1,4 +1,5 @@
 #include "Anchor.h"
+#include "Coop.h"
 #include "soh/Enhancements/nametag.h"
 
 extern "C" {
@@ -118,7 +119,10 @@ void DummyPlayer_Update(Actor* actor, PlayState* play) {
 
     AnchorClient& client = Anchor::Instance->clients[clientId];
 
-    if (client.sceneNum != gPlayState->sceneNum || !client.online || !client.isSaveLoaded) {
+    // A partner of another Link age lives in another "instance" of the world (the time has moved on for one of us): hidden,
+    // no collision, no name tag. Items, flags and the team's death rule still apply.
+    if (client.sceneNum != gPlayState->sceneNum || !client.online || !client.isSaveLoaded ||
+        !Coop::SameInstance(client.linkAge)) {
         actor->world.pos.x = -9999.0f;
         actor->world.pos.y = -9999.0f;
         actor->world.pos.z = -9999.0f;

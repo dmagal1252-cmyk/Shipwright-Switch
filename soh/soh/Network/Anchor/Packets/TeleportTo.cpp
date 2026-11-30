@@ -1,4 +1,6 @@
 #include "soh/Network/Anchor/Anchor.h"
+#include "soh/Network/Anchor/Coop.h"
+#include "soh/Notification/Notification.h"
 #include <nlohmann/json.hpp>
 #include "soh/Enhancements/game-interactor/GameInteractor.h"
 #include "soh/Network/Anchor/JsonConversions.hpp"
@@ -49,6 +51,15 @@ void Anchor::HandlePacket_TeleportTo(nlohmann::json payload) {
     gPlayState->nextEntranceIndex = entranceIndex;
     gPlayState->transitionTrigger = TRANS_TRIGGER_START;
     gPlayState->transitionType = TRANS_TYPE_INSTANT;
+
+    // A partner of another Link age lives in another version of the world: his exact position may be inside a wall or
+    // in the void here, so arrive at the scene's normal entrance instead (no respawn position).
+    auto partner = clients.find(payload.value("clientId", 0u));
+    if (partner != clients.end() && !Coop::SameInstance(partner->second.linkAge)) {
+        gSaveContext.nextTransitionType = TRANS_TYPE_FADE_BLACK_FAST;
+        Notification::Emit({ .message = "Your partner is in another time: arriving at the scene entrance" });
+        return;
+    }
     gSaveContext.respawn[RESPAWN_MODE_DOWN].entranceIndex = entranceIndex;
     gSaveContext.respawn[RESPAWN_MODE_DOWN].roomIndex = roomIndex;
     gSaveContext.respawn[RESPAWN_MODE_DOWN].pos = posRot.pos;

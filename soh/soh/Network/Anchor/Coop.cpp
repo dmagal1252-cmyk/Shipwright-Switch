@@ -345,11 +345,20 @@ bool PositionsSyncedFor(const Actor* actor) {
     return actor->category == ACTORCAT_BOSS && SyncBossPositionsEnabled();
 }
 
-// Ids of the other players that are in the same scene and room as this device
+// A packet whose sender lives in this device's "time" (same Link age). Unknown sender = not the same.
+bool FromSameInstance(const nlohmann::json& payload) {
+    if (!payload.contains("clientId") || !payload.at("clientId").is_number_unsigned()) {
+        return false;
+    }
+    auto it = Anchor::Instance->clients.find(payload.at("clientId").get<uint32_t>());
+    return it != Anchor::Instance->clients.end() && SameInstance(it->second.linkAge);
+}
+
+// Ids of the other players that are in the same scene and room as this device (and in the same time, see SameInstance)
 void RoomMembers(std::vector<uint32_t>& others) {
     others.clear();
     for (auto& [id, client] : Anchor::Instance->clients) {
-        if (client.self || !client.online || !client.isSaveLoaded) {
+        if (client.self || !client.online || !client.isSaveLoaded || !SameInstance(client.linkAge)) {
             continue;
         }
         if (client.sceneNum != gPlayState->sceneNum || client.curRoomNum != gPlayState->roomCtx.curRoom.num) {
@@ -466,6 +475,13 @@ void ApplyFirstRunDefaults() {
     if (changed) {
         CVarSave();
     }
+}
+
+// Players of different Link ages live in different "instances" of the world (another version of each scene, other enemies
+// and NPCs, the time has moved on for one of them): they do not see each other and do not share combat or enemy positions.
+// Items, flags, bottles and the team's death rule still apply to everybody.
+bool SameInstance(int32_t otherLinkAge) {
+    return otherLinkAge == gSaveContext.linkAge;
 }
 
 void Reset() {
@@ -1007,6 +1023,10 @@ void HandleRemoteState(const nlohmann::json& payload) {
         return;
     }
     sStats.statesReceived++;
+    if (!FromSameInstance(payload)) {
+        sStats.otherAgeIgnored++;
+        return;
+    }
 
     if (!SyncEnabled() || !SyncPositionsEnabled() || scene != gPlayState->sceneNum ||
         room != gPlayState->roomCtx.curRoom.num) {
@@ -1097,6 +1117,10 @@ void HandleRemoteDamage(const nlohmann::json& payload) {
     }
 
     sStats.hitsReceived++;
+    if (!FromSameInstance(payload)) {
+        sStats.otherAgeIgnored++;
+        return;
+    }
     if (!SyncEnabled() || hit.key.scene != gPlayState->sceneNum) {
         return;
     }
@@ -1121,6 +1145,10 @@ void HandleRemoteDefeated(const nlohmann::json& payload) {
     }
 
     sStats.killsReceived++;
+    if (!FromSameInstance(payload)) {
+        sStats.otherAgeIgnored++;
+        return;
+    }
     if (!SyncEnabled()) {
         return;
     }
@@ -1348,7 +1376,8 @@ void* EnemyTargetOverride(void* enemyPtr, void* localPlayerPtr) {
     Actor* best = nullptr;
     float bestSq = FLT_MAX;
     for (auto& [clientId, client] : anchor->clients) {
-        if (client.self || !client.online || !client.isSaveLoaded || client.sceneNum != gPlayState->sceneNum) {
+        if (client.self || !client.online || !client.isSaveLoaded || client.sceneNum != gPlayState->sceneNum ||
+            !SameInstance(client.linkAge)) {
             continue;
         }
         Player* remote = client.player;
@@ -1461,7 +1490,8 @@ void DrawPartnerHearts() {
     bool setup = false;
     for (auto& [clientId, client] : anchor->clients) {
         if (client.self || !client.online || !client.isSaveLoaded || client.player == nullptr ||
-            client.sceneNum != gPlayState->sceneNum || client.healthCapacity < kHeartUnits) {
+            client.sceneNum != gPlayState->sceneNum || client.healthCapacity < kHeartUnits ||
+            !SameInstance(client.linkAge)) {
             continue;
         }
 

@@ -469,6 +469,7 @@ void Anchor::RegisterHooks() {
             // within dungeons. If showLocationsMode isn't all players (2), only show compass icons for players of the
             // same team
             if (!client.self && client.online && client.player && client.sceneNum == gPlayState->sceneNum &&
+                Coop::SameInstance(client.linkAge) &&
                 (!isInDungeon || client.curRoomNum == displayedRoomNum) &&
                 (Anchor::Instance->roomState.showLocationsMode == 2 || client.teamId == teamId)) {
                 compassIcons.push_back(

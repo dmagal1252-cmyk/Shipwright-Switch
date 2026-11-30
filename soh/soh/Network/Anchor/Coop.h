@@ -26,6 +26,10 @@ namespace Coop {
 // Called once at startup; a value the player already chose (even 0) is never changed.
 void ApplyFirstRunDefaults();
 
+// True when a player with this Link age lives in the same "time" as this device. Players of different ages are different
+// instances of the world: they are hidden from each other and share no combat / enemy positions.
+bool SameInstance(int32_t otherLinkAge);
+
 // Clears all pending events and bookkeeping (connection lost / Anchor disabled).
 void Reset();
 
