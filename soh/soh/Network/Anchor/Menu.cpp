@@ -335,7 +335,7 @@ void AnchorAdminMenu(WidgetInfo& info) {
     }
     if (UIWidgets::CVarCombobox("Allow Teleporting To:", CVAR_REMOTE_ANCHOR("RoomSettings.TeleportMode"), teleportModes,
                                 UIWidgets::ComboboxOptions()
-                                    .DefaultIndex(1)
+                                    .DefaultIndex(2)
                                     .LabelPosition(UIWidgets::LabelPositions::Above)
                                     .Color(THEME_COLOR))) {
         anchor->SendPacket_UpdateRoomState();

@@ -26,7 +26,8 @@ nlohmann::json Anchor::PrepRoomState() {
         payload["coopHealthMode"] = CVarGetInteger(CVAR_REMOTE_ANCHOR("RoomSettings.CoopHealthMode"), 1);
         payload["pvpMode"] = CVarGetInteger(CVAR_REMOTE_ANCHOR("RoomSettings.PvpMode"), 1);
         payload["showLocationsMode"] = CVarGetInteger(CVAR_REMOTE_ANCHOR("RoomSettings.ShowLocationsMode"), 1);
-        payload["teleportMode"] = CVarGetInteger(CVAR_REMOTE_ANCHOR("RoomSettings.TeleportMode"), 1);
+        // co-op: teleporting to a partner is the way out of softlocks, so the default is "All" (not just the same team)
+        payload["teleportMode"] = CVarGetInteger(CVAR_REMOTE_ANCHOR("RoomSettings.TeleportMode"), 2);
         payload["syncItemsAndFlags"] = CVarGetInteger(CVAR_REMOTE_ANCHOR("RoomSettings.SyncItemsAndFlags"), 1);
     }
 
