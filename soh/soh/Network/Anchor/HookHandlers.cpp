@@ -187,6 +187,12 @@ void Anchor::RegisterHooks() {
         Actor* actor = va_arg(args, Actor*);
         Color_RGB8* color = va_arg(args, Color_RGB8*);
 
+        // The Anchor colour only replaces the default (Kokiri) tunic. Any other tunic keeps its own colour, whatever
+        // colour the player picked, so you can tell at a glance when somebody wears the Goron / Zora tunic.
+        if (((Player*)actor)->currentTunic != PLAYER_TUNIC_KOKIRI) {
+            return;
+        }
+
         if (actor == myPlayer) {
             Color_RGBA8 ownColor = CVarGetColor(CVAR_REMOTE_ANCHOR("Color.Value"), { 100, 255, 100 });
             color->r = ownColor.r;
