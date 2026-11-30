@@ -32,6 +32,7 @@ void Anchor::Disable() {
 void Anchor::OnConnected() {
     SendPacket_Handshake();
     RegisterHooks();
+    Coop::RequestBackupOnConnect(); // if a save is already loaded, back it up (done on the game thread)
 
     if (IsSaveLoaded()) {
         SendPacket_RequestTeamState();

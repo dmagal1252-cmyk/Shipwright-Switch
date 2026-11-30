@@ -276,6 +276,7 @@ void AnchorMainMenu(WidgetInfo& info) {
             ImGui::Text("Health: sent %u (+%u healing), received %u, applied %u", coopStats.healthSent,
                         coopStats.healSent, coopStats.healthReceived, coopStats.healthApplied);
         }
+        ImGui::Text("Save backups made this run: %u (Save/backup-coop)", coopStats.savesBackedUp);
         ImGui::Text("Bottles: sent %u, received %u, applied %u, ignored %u, same bottle counted once %u",
                     coopStats.bottleSent, coopStats.bottleReceived, coopStats.bottleApplied, coopStats.bottleIgnored,
                     coopStats.bottleCollapsed);

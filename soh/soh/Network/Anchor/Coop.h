@@ -48,6 +48,10 @@ void* EnemyTargetOverride(void* enemyActor, void* localPlayerActor);
 // Shared bottles: the game handed an item to our Link / a partner's GIVE_ITEM for an empty bottle arrived.
 bool OnItemReceived(bool isEmptyBottle, bool fromPartner); // true = duplicate bottle taken back, do not announce it
 bool OnPartnerBottleGrant();                               // true = ignore it, we got the same bottle ourselves
+// Save backup: a copy of the save file in Save\backup-coop, made once per connection and save file, before a partner's
+// items / flags can be written into it. The connect-time request is carried out on the game thread (OnFrame).
+void BackupSave(int fileNum);
+void RequestBackupOnConnect();
 void ResyncBottles(); // after something changed the inventory on purpose (team state, partner's item)
 
 // Incoming packets (game thread)

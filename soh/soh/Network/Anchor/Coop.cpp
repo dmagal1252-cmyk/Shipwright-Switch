@@ -7,6 +7,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -62,6 +64,8 @@ HealthWatcher sHealth;
 BottleGrantWindow sBottleGrants;
 uint8_t sBottleSnap[kBottleSlots] = { 0xFF, 0xFF, 0xFF, 0xFF }; // contents of the four bottles one frame ago
 bool sBottleSnapValid = false;
+std::set<int> sBackedUpFiles; // save files already backed up during this connection
+bool sBackupOnConnect = false;
 
 // Stand-in for the remote player's weapon. Remote hits are injected as if this collider had touched the enemy.
 ColliderInfo sFakeAtInfo[kFakeSlots];
@@ -471,6 +475,7 @@ void Reset() {
     sHealth.Reset();
     sBottleGrants.Reset();
     sBottleSnapValid = false;
+    sBackedUpFiles.clear();
 }
 
 const Stats& GetStats() {
@@ -755,11 +760,63 @@ void ResyncBottles() {
     }
 }
 
+void BackupSave(int fileNum) {
+    if (fileNum < 0 || fileNum > 2 || sBackedUpFiles.count(fileNum) != 0) {
+        return;
+    }
+    sBackedUpFiles.insert(fileNum); // once per connection, whatever happens below
+    try {
+        // same path the game uses (SaveManager::GetFileName is private): <app folder>/Save/file<N>.sav
+        std::filesystem::path src = std::filesystem::path(Ship::Context::GetPathRelativeToAppDirectory("Save")) /
+                                    ("file" + std::to_string(fileNum + 1) + ".sav");
+        if (!std::filesystem::exists(src)) {
+            CoopLog("save backup skipped: %s does not exist yet", src.filename().string().c_str());
+            return;
+        }
+        std::filesystem::path dir = src.parent_path() / "backup-coop";
+        std::filesystem::create_directories(dir);
+
+        char stamp[32];
+        std::time_t now = std::time(nullptr);
+        std::tm tmv{};
+#ifdef _WIN32
+        localtime_s(&tmv, &now);
+#else
+        localtime_r(&now, &tmv);
+#endif
+        std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tmv);
+
+        std::filesystem::path dst = dir / BackupFileName(fileNum + 1, stamp);
+        std::filesystem::copy_file(src, dst, std::filesystem::copy_options::skip_existing);
+        sStats.savesBackedUp++;
+        CoopLog("save backup: %s -> backup-coop\%s", src.filename().string().c_str(), dst.filename().string().c_str());
+        Notification::Emit({ .message = "Save backed up before syncing with your team (Save/backup-coop)" });
+
+        std::vector<std::string> names;
+        for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+            names.push_back(entry.path().filename().string());
+        }
+        for (const std::string& old : BackupsToDelete(names, fileNum + 1, kSaveBackupsKept)) {
+            std::filesystem::remove(dir / old);
+        }
+    } catch (const std::exception& e) {
+        CoopLog("save backup FAILED: %s", e.what());
+    }
+}
+
+void RequestBackupOnConnect() {
+    sBackupOnConnect = true;
+}
+
 void TickHeartsButton(); // partner hearts, further down
 
 void OnFrame() {
     if (Anchor::Instance == nullptr || gPlayState == nullptr) {
         return;
+    }
+    if (sBackupOnConnect && Anchor::Instance->IsSaveLoaded()) {
+        sBackupOnConnect = false;
+        BackupSave(gSaveContext.fileNum);
     }
     TickBottles();
     TickHealing();

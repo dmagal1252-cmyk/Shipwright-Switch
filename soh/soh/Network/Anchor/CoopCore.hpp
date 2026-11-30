@@ -103,6 +103,7 @@ struct Stats {
     uint32_t bottleApplied = 0;
     uint32_t bottleIgnored = 0;   // partner's change that did not fit our bottles (nothing to empty / no free bottle)
     uint32_t bottleCollapsed = 0; // the same bottle got by both players at once, counted once
+    uint32_t savesBackedUp = 0;   // copies of the save file made before a co-op session could change it
     uint32_t statesSent = 0;     // ACTOR_STATE packets sent (this device owned the room's enemies)
     uint32_t statesReceived = 0;  // ACTOR_STATE packets received
     uint32_t puppetFrames = 0;    // enemy updates that followed the owner's position
@@ -456,6 +457,40 @@ class HealthWatcher {
     int32_t pending_ = 0;
     int32_t lastRise_ = 0;
 };
+
+// MARK: - Save backup (copy of the save file the first time a co-op session could change it)
+
+constexpr int kSaveBackupsKept = 10; // per save file
+
+// "file2-20261130-193512.sav": file number is 1-based (as on disk); the stamp sorts in time order.
+inline std::string BackupFileName(int fileNum1Based, const std::string& stamp) {
+    return "file" + std::to_string(fileNum1Based) + "-" + stamp + ".sav";
+}
+
+inline bool IsBackupOf(const std::string& name, int fileNum1Based) {
+    std::string prefix = "file" + std::to_string(fileNum1Based) + "-";
+    return name.size() > prefix.size() + 4 && name.compare(0, prefix.size(), prefix) == 0 &&
+           name.compare(name.size() - 4, 4, ".sav") == 0;
+}
+
+// Names (of the same save file) to delete so that only the `keep` newest remain. Never returns the newest ones.
+inline std::vector<std::string> BackupsToDelete(std::vector<std::string> names, int fileNum1Based, int keep) {
+    std::vector<std::string> mine;
+    for (auto& n : names) {
+        if (IsBackupOf(n, fileNum1Based)) {
+            mine.push_back(n);
+        }
+    }
+    std::sort(mine.begin(), mine.end());
+    std::vector<std::string> out;
+    if (keep < 0) {
+        keep = 0;
+    }
+    if (static_cast<int>(mine.size()) > keep) {
+        out.assign(mine.begin(), mine.end() - keep);
+    }
+    return out;
+}
 
 // MARK: - Partner hearts (hold a button to see the other Links' health as hearts above their heads)
 
