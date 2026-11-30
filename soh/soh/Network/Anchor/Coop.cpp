@@ -436,6 +436,22 @@ bool TargetingEnabled() {
     return CVarGetInteger(CVAR_REMOTE_ANCHOR("Coop.EnemiesTargetBoth"), 0) != 0 || SyncPositionsEnabled();
 }
 
+void ApplyFirstRunDefaults() {
+    static const char* const kDefaultsOn[] = { CVAR_ENHANCEMENT("DpadEquips"),
+                                               CVAR_ENHANCEMENT("AssignableTunicsAndBoots") };
+    bool changed = false;
+    for (const char* name : kDefaultsOn) {
+        // -1 = never set in the config. Anything else (including 0 chosen by the player) is left alone.
+        if (CVarGetInteger(name, -1) == -1) {
+            CVarSetInteger(name, 1);
+            changed = true;
+        }
+    }
+    if (changed) {
+        CVarSave();
+    }
+}
+
 void Reset() {
     std::lock_guard<std::recursive_mutex> lock(sMutex);
     sPuppets.clear();

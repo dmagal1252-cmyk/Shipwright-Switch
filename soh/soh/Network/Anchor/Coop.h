@@ -22,6 +22,10 @@
  */
 namespace Coop {
 
+// Defaults of this build for settings the player never touched (D-pad item slots, assignable shields/tunics/boots).
+// Called once at startup; a value the player already chose (even 0) is never changed.
+void ApplyFirstRunDefaults();
+
 // Clears all pending events and bookkeeping (connection lost / Anchor disabled).
 void Reset();
 
