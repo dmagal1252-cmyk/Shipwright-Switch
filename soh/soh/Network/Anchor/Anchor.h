@@ -69,6 +69,7 @@ typedef struct {
     u8 showLocationsMode; // 0 = none, 1 = team, 2 = all
     u8 teleportMode;      // 0 = off, 1 = team, 2 = all
     u8 syncItemsAndFlags; // 0 = off, 1 = on
+    u8 coopHealthMode;    // 0 = independent, 1 = shared damage & healing, 2 = shared death (see CoopCore::HealthMode)
 } RoomState;
 
 class Anchor : public Network {
@@ -91,6 +92,8 @@ class Anchor : public Network {
     void SetDummyPlayerClientId(const Actor* actor, uint32_t clientId);
 
     void HandlePacket_ActorState(nlohmann::json payload);
+    void HandlePacket_PlayerHealth(nlohmann::json payload);
+    void HandlePacket_PlayerBottle(nlohmann::json payload);
     void HandlePacket_ActorDamage(nlohmann::json payload);
     void HandlePacket_ActorDefeated(nlohmann::json payload);
     void HandlePacket_AllClientState(nlohmann::json payload);
@@ -128,6 +131,8 @@ class Anchor : public Network {
     inline static const std::string ACTOR_DAMAGE = "ACTOR_DAMAGE";       // co-op: a hit on an enemy / boss
     inline static const std::string ACTOR_DEFEATED = "ACTOR_DEFEATED";   // co-op: an enemy / boss was defeated
     inline static const std::string ACTOR_STATE = "ACTOR_STATE";         // co-op: where the owner's enemies are
+    inline static const std::string PLAYER_HEALTH = "PLAYER_HEALTH";     // co-op: a change of Link's health (shared health)
+    inline static const std::string PLAYER_BOTTLE = "PLAYER_BOTTLE";     // co-op: a bottle's contents changed (shared bottles)
     inline static const std::string ALL_CLIENT_STATE = "ALL_CLIENT_STATE";
     inline static const std::string DAMAGE_PLAYER = "DAMAGE_PLAYER";
     inline static const std::string DISABLE_ANCHOR = "DISABLE_ANCHOR";
@@ -168,6 +173,8 @@ class Anchor : public Network {
     bool CanTeleportTo(uint32_t clientId);
     uint32_t GetDummyPlayerClientId(const Actor* actor);
 
+    void SendPacket_PlayerHealth(int32_t delta, bool kill);
+    void SendPacket_PlayerBottle(uint8_t from, uint8_t to);
     void SendPacket_ActorState(int32_t scene, int32_t room, const std::vector<CoopCore::StateEntry>& entries);
     void SendPacket_ActorDamage(const CoopCore::HitEvent& hit);
     void SendPacket_ActorDefeated(const CoopCore::KillEvent& kill);

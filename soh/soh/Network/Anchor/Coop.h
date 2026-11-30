@@ -36,10 +36,19 @@ void OnCollisionStage(int32_t stage);
 void OnLocalDefeat(void* actor);
 void OnSceneSpawnActors();
 void OnActorUpdated(void* actor);
+void OnLocalHealthChange(int16_t amount);
+void OnFrame(); // once per frame: bottle contents and healing that the game does not report by itself
 void* EnemyTargetOverride(void* enemyActor, void* localPlayerActor);
+
+// Shared bottles: the game handed an item to our Link / a partner's GIVE_ITEM for an empty bottle arrived.
+bool OnItemReceived(bool isEmptyBottle, bool fromPartner); // true = duplicate bottle taken back, do not announce it
+bool OnPartnerBottleGrant();                               // true = ignore it, we got the same bottle ourselves
+void ResyncBottles(); // after something changed the inventory on purpose (team state, partner's item)
 
 // Incoming packets (game thread)
 void HandleRemoteState(const nlohmann::json& payload);
+void HandleRemoteHealth(const nlohmann::json& payload);
+void HandleRemoteBottle(const nlohmann::json& payload);
 void HandleRemoteDamage(const nlohmann::json& payload);
 void HandleRemoteDefeated(const nlohmann::json& payload);
 

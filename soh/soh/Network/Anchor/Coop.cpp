@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -16,7 +17,9 @@
 #include "soh/ActorDB.h"
 #include "soh/Enhancements/game-interactor/GameInteractor.h"
 #include "soh/Enhancements/game-interactor/GameInteractor_Hooks.h"
+#include "soh/Notification/Notification.h"
 #include "soh/ObjectExtension/ActorListIndex.h"
+#include "soh/util.h"
 
 extern "C" {
 #include "macros.h"
@@ -42,6 +45,12 @@ std::vector<KillEvent> sKills;
 std::vector<Actor*> sLethalTargets; // enemies hit with a forced-lethal hit this frame (only valid within one frame)
 Stats sStats;
 EventLog sLog;
+
+// Shared bottles / healing (see the "Bottles" and "Shared health" sections below)
+HealthWatcher sHealth;
+BottleGrantWindow sBottleGrants;
+uint8_t sBottleSnap[kBottleSlots] = { 0xFF, 0xFF, 0xFF, 0xFF }; // contents of the four bottles one frame ago
+bool sBottleSnapValid = false;
 
 // Stand-in for the remote player's weapon. Remote hits are injected as if this collider had touched the enemy.
 ColliderInfo sFakeAtInfo[kFakeSlots];
@@ -432,6 +441,9 @@ void Reset() {
     sHits.clear();
     sKills.clear();
     sLethalTargets.clear();
+    sHealth.Reset();
+    sBottleGrants.Reset();
+    sBottleSnapValid = false;
 }
 
 const Stats& GetStats() {
@@ -550,6 +562,283 @@ void OnLocalDefeat(void* actorPtr) {
 }
 
 // MARK: - Receiving (partner events -> local world)
+
+// MARK: - Shared health (mode chosen by the host in the Anchor menu: room setting coopHealthMode)
+
+// Our Link's health changed (damage, potion, heart...): tell the others, if the room shares health
+void OnLocalHealthChange(int16_t amount) {
+    if (amount == 0 || !SyncEnabled()) {
+        return;
+    }
+
+    // The game reports this change itself, so the "watch the health value" healing detector must not count it again
+    sHealth.Rebase(gSaveContext.health);
+
+    uint8_t mode = Anchor::Instance->roomState.coopHealthMode;
+    // A Link with a fairy in a bottle does not die: the fairy brings it back (and the fairy is shared, see below)
+    bool dead = amount < 0 && gSaveContext.health <= 0 && !Inventory_HasSpecificBottle(ITEM_FAIRY);
+    if (mode == HEALTH_INDEPENDENT || (mode == HEALTH_SHARED_DEATH && !dead)) {
+        return;
+    }
+
+    Anchor::Instance->SendPacket_PlayerHealth(amount, dead);
+    sStats.healthSent++;
+    CoopLog("sent health change %d%s", static_cast<int>(amount), dead ? " (Link died)" : "");
+}
+
+// Healing that the game does not report through Health_ChangeBy (potions, the revival fairy, fountains: they refill the
+// hearts through gSaveContext.healthAccumulator) is noticed by watching the health value, once per frame.
+void TickHealing() {
+    if (gPlayState == nullptr) {
+        return;
+    }
+    Anchor* anchor = Anchor::Instance;
+    if (!SyncEnabled() || anchor->roomState.coopHealthMode != HEALTH_SHARED) {
+        sHealth.Rebase(gSaveContext.health);
+        return;
+    }
+
+    int32_t heal = sHealth.Tick(gSaveContext.health, static_cast<int32_t>(gPlayState->gameplayFrames));
+    if (heal > 0) {
+        anchor->SendPacket_PlayerHealth(heal, false);
+        sStats.healSent++;
+        CoopLog("sent healing +%d (potion / fairy / fountain)", static_cast<int>(heal));
+    }
+}
+
+void HandleRemoteHealth(const nlohmann::json& payload) {
+    int32_t delta = 0;
+    bool kill = false;
+    if (!Json::HealthFromJson(payload, delta, kill)) {
+        sStats.badPackets++;
+        SPDLOG_WARN("[Coop] malformed PLAYER_HEALTH packet ignored");
+        return;
+    }
+    sStats.healthReceived++;
+
+    if (!SyncEnabled()) {
+        return;
+    }
+    uint8_t mode = Anchor::Instance->roomState.coopHealthMode;
+    if (mode == HEALTH_INDEPENDENT || (mode == HEALTH_SHARED_DEATH && !kill)) {
+        return;
+    }
+
+    // Not during cutscenes / item pickups / while already dead (same rule as the PvP damage packet)
+    Player* self = GET_PLAYER(gPlayState);
+    if (self == nullptr || Player_InBlockingCsMode(gPlayState, self) ||
+        (self->stateFlags1 & (PLAYER_STATE1_IN_ITEM_CS | PLAYER_STATE1_GETTING_ITEM | PLAYER_STATE1_DEAD))) {
+        CoopLog("ignored partner health change %d (cutscene / item / already dead)", static_cast<int>(delta));
+        return;
+    }
+
+    int32_t before = gSaveContext.health;
+    int32_t after = kill ? 0 : ApplyHealthDelta(before, gSaveContext.healthCapacity, delta);
+    // The partner's lethal hit was absorbed by the partner's fairy (not a death: kill is false). The fairy is shared,
+    // so ours must not be used up a second time by this Link also "dying": stay alive on the last sliver of health. Our
+    // copy of the fairy is removed by the partner's bottle packet, and the partner's revival heals both of us.
+    if (!kill && after <= 0 && before > 0 && Inventory_HasSpecificBottle(ITEM_FAIRY)) {
+        after = 1;
+    }
+    if (after == before) {
+        return;
+    }
+
+    gSaveContext.health = static_cast<s16>(after);
+    sHealth.Rebase(after); // already counted: the healing detector must not send it back
+    if (after < before) {
+        Actor_SetColorFilter(&self->actor, 0x4000, 0xFF, 0, 8); // the red flash of being hit
+    }
+    sStats.healthApplied++;
+    CoopLog("partner's health change applied: %d -> %d%s", before, after, kill ? " (partner died)" : "");
+}
+
+// MARK: - Shared bottles
+//
+// Items are shared through GIVE_ITEM (a bottle, a heart piece... reaches every player). What was NOT shared is what is
+// inside the bottles, and two players getting the same bottle at the same moment ended up with two. Both are handled here:
+//  - a bottle whose contents changed (fairy used, potion drunk, a fairy / bug caught...) tells the partners (PLAYER_BOTTLE),
+//    who apply the same change to one of their bottles (the pool of contents is shared, like the rest of the inventory)
+//  - the bottle that both players get "at the same time" (same chest / same quest) counts once
+
+namespace {
+
+constexpr BottleIds kBottleIds = { static_cast<uint8_t>(ITEM_NONE), static_cast<uint8_t>(ITEM_BOTTLE),
+                                   static_cast<uint8_t>(ITEM_LETTER_RUTO) };
+
+int64_t NowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+bool ItemSharingEnabled() {
+    Anchor* anchor = Anchor::Instance;
+    return anchor != nullptr && anchor->isConnected && anchor->roomState.syncItemsAndFlags && gPlayState != nullptr &&
+           anchor->IsSaveLoaded();
+}
+
+void ReadBottles(uint8_t out[kBottleSlots]) {
+    for (int i = 0; i < kBottleSlots; i++) {
+        out[i] = gSaveContext.inventory.items[SLOT_BOTTLE_1 + i];
+    }
+}
+
+void ResyncBottleSnapshot() {
+    ReadBottles(sBottleSnap);
+    sBottleSnapValid = true;
+}
+
+std::string ItemLabel(uint8_t item) {
+    try {
+        return SohUtils::GetItemName(item);
+    } catch (...) {
+        return "item " + std::to_string(item);
+    }
+}
+
+} // namespace
+
+// Called every frame: look for bottles whose contents changed and tell the partners
+void TickBottles() {
+    if (!ItemSharingEnabled()) {
+        sBottleSnapValid = false;
+        return;
+    }
+    if (!sBottleSnapValid) {
+        ResyncBottleSnapshot();
+        return;
+    }
+
+    uint8_t cur[kBottleSlots];
+    ReadBottles(cur);
+    BottleChange changes[kBottleSlots];
+    int n = DiffBottles(sBottleSnap, cur, kBottleIds, changes, kBottleSlots);
+    std::memcpy(sBottleSnap, cur, sizeof(sBottleSnap));
+
+    for (int i = 0; i < n; i++) {
+        Anchor::Instance->SendPacket_PlayerBottle(changes[i].from, changes[i].to);
+        sStats.bottleSent++;
+        CoopLog("sent bottle change %s -> %s", ItemLabel(changes[i].from).c_str(), ItemLabel(changes[i].to).c_str());
+    }
+}
+
+void ResyncBottles() {
+    if (ItemSharingEnabled()) {
+        ResyncBottleSnapshot();
+    }
+}
+
+void OnFrame() {
+    if (Anchor::Instance == nullptr || gPlayState == nullptr) {
+        return;
+    }
+    TickBottles();
+    TickHealing();
+}
+
+// An item was handed to our Link (Item_Give). `fromPartner` = it is the replay of a GIVE_ITEM packet.
+// Returns true when it was a duplicate empty bottle that has just been taken back (do not announce it to the partners).
+bool OnItemReceived(bool isEmptyBottle, bool fromPartner) {
+    if (!ItemSharingEnabled()) {
+        return false;
+    }
+
+    // The bottle snapshot taken last frame tells which slot the new bottle went to
+    uint8_t before[kBottleSlots] = { 0xFF, 0xFF, 0xFF, 0xFF };
+    bool hadSnapshot = sBottleSnapValid;
+    std::memcpy(before, sBottleSnap, sizeof(before));
+
+    bool takenBack = false;
+    if (isEmptyBottle && !fromPartner) {
+        if (sBottleGrants.CollapseLocal(NowMs())) {
+            if (hadSnapshot) {
+                for (int i = kBottleSlots - 1; i >= 0; i--) {
+                    if (before[i] == kBottleIds.none && gSaveContext.inventory.items[SLOT_BOTTLE_1 + i] == kBottleIds.empty) {
+                        gSaveContext.inventory.items[SLOT_BOTTLE_1 + i] = kBottleIds.none;
+                        takenBack = true;
+                        break;
+                    }
+                }
+            }
+            sStats.bottleCollapsed++;
+            CoopLog("got a bottle the partner had just received too: counted once%s",
+                    takenBack ? " (the second bottle was taken back)" : " (could not tell which one to take back)");
+            if (takenBack) {
+                Notification::Emit({ .message = "Bottle already received from your partner: counted once" });
+            }
+        } else {
+            sBottleGrants.NoteLocal(NowMs());
+        }
+    }
+
+    // Item_Give may have filled a bottle (milk, potion...): that already travels in GIVE_ITEM, so it is not a "change"
+    ResyncBottleSnapshot();
+    return takenBack;
+}
+
+// A partner's GIVE_ITEM for an empty bottle arrived. Returns true when we just got that same bottle ourselves.
+bool OnPartnerBottleGrant() {
+    if (!ItemSharingEnabled()) {
+        return false;
+    }
+    if (sBottleGrants.CollapseRemote(NowMs())) {
+        sStats.bottleCollapsed++;
+        CoopLog("partner's bottle ignored: we had just received the same one");
+        return true;
+    }
+    sBottleGrants.NoteRemote(NowMs());
+    return false;
+}
+
+void HandleRemoteBottle(const nlohmann::json& payload) {
+    uint8_t from = 0, to = 0;
+    if (!Json::BottleFromJson(payload, from, to) || !BottleChangeValid(from, to, kBottleIds)) {
+        sStats.badPackets++;
+        SPDLOG_WARN("[Coop] malformed PLAYER_BOTTLE packet ignored");
+        return;
+    }
+    sStats.bottleReceived++;
+
+    if (!ItemSharingEnabled()) {
+        return;
+    }
+
+    uint8_t items[kBottleSlots];
+    ReadBottles(items);
+    int slot = FindBottleSlot(items, from);
+    if (slot < 0) {
+        // Nothing like that in our bottles (we already used it, or never had it): nothing to do
+        sStats.bottleIgnored++;
+        CoopLog("partner's bottle change %s -> %s ignored (no such bottle here)", ItemLabel(from).c_str(),
+                ItemLabel(to).c_str());
+        return;
+    }
+
+    const int absSlot = SLOT_BOTTLE_1 + slot;
+    gSaveContext.inventory.items[absSlot] = to;
+    // Same bottle on a C button / D-pad: update what is equipped and its icon (what Inventory_ConsumeFairy does)
+    for (int j = 1; j < ARRAY_COUNT(gSaveContext.equips.buttonItems) && j - 1 < ARRAY_COUNT(gSaveContext.equips.cButtonSlots);
+         j++) {
+        if (gSaveContext.equips.cButtonSlots[j - 1] == absSlot && gSaveContext.equips.buttonItems[j] == from) {
+            gSaveContext.equips.buttonItems[j] = to;
+            Interface_LoadItemIcon1(gPlayState, j);
+        }
+    }
+    sBottleSnap[slot] = to; // applied from the partner: not a local change, do not send it back
+    sStats.bottleApplied++;
+    CoopLog("partner's bottle change applied: %s -> %s (bottle %d)", ItemLabel(from).c_str(), ItemLabel(to).c_str(),
+            slot + 1);
+
+    uint32_t clientId = payload.value("clientId", 0u);
+    auto it = Anchor::Instance->clients.find(clientId);
+    if (it != Anchor::Instance->clients.end()) {
+        if (to == kBottleIds.empty) {
+            Notification::Emit({ .prefix = it->second.name, .message = "used", .suffix = ItemLabel(from) });
+        } else if (from == kBottleIds.empty) {
+            Notification::Emit({ .prefix = it->second.name, .message = "bottled", .suffix = ItemLabel(to) });
+        }
+    }
+}
 
 void HandleRemoteState(const nlohmann::json& payload) {
     int32_t scene = 0, room = 0;
@@ -940,6 +1229,8 @@ void Anchor::RegisterCoopHooks() {
     COND_HOOK(OnBossDefeat, isConnected, [](void* actor) { Coop::OnLocalDefeat(actor); });
     COND_HOOK(OnSceneSpawnActors, isConnected, []() { Coop::OnSceneSpawnActors(); });
     COND_HOOK(OnActorUpdate, isConnected, [](void* actor) { Coop::OnActorUpdated(actor); });
+    COND_HOOK(OnPlayerHealthChange, isConnected, [](int16_t amount) { Coop::OnLocalHealthChange(amount); });
+    COND_HOOK(OnGameFrameUpdate, isConnected, []() { Coop::OnFrame(); });
 
     GameInteractor_SetActorTargetOverride(isConnected ? &Coop::EnemyTargetOverride : nullptr);
 }

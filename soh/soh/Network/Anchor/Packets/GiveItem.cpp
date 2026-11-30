@@ -1,6 +1,7 @@
 #include <nlohmann/json.hpp>
 
 #include "soh/Network/Anchor/Anchor.h"
+#include "soh/Network/Anchor/Coop.h"
 #include "soh/Enhancements/randomizer/static_data.h"
 #include "soh/Notification/Notification.h"
 #include "soh/SohGui/ImGuiUtils.h"
@@ -59,6 +60,11 @@ void Anchor::HandlePacket_GiveItem(nlohmann::json payload) {
         getItemEntry = Rando::StaticData::RetrieveItem(static_cast<RandomizerGet>(getItemId)).GetGIEntry_Copy();
     }
 
+    // Co-op: the same empty bottle that we just got ourselves (same chest / same quest at the same time) counts once
+    if (getItemEntry.itemId == ITEM_BOTTLE && Coop::OnPartnerBottleGrant()) {
+        return;
+    }
+
     if (getItemEntry.modIndex == MOD_NONE) {
         if (getItemEntry.getItemId == GI_SWORD_BGS) {
             gSaveContext.bgsFlag = true;
@@ -72,6 +78,9 @@ void Anchor::HandlePacket_GiveItem(nlohmann::json payload) {
             Randomizer_Item_Give(gPlayState, getItemEntry);
         }
     }
+
+    // Item_Give may have filled a bottle (milk, potion...): not a local change, do not send it back as one
+    Coop::ResyncBottles();
 
     // Full heal if getting a heart container or piece
     if (getItemEntry.gid == GID_HEART_CONTAINER || getItemEntry.gid == GID_HEART_PIECE) {

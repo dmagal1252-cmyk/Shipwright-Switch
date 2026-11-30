@@ -16,6 +16,7 @@ extern std::shared_ptr<AnchorRoomWindow> mAnchorRoomWindow;
 static const char* pvpModes[3] = { "Off", "On", "On + Friendly Fire" };
 static std::vector<const char*> teleportModes = { "None", "Team Only", "All" };
 static std::vector<const char*> showLocationsModes = { "None", "Team Only", "All" };
+static std::vector<const char*> healthModes = { "Independent", "Shared damage & healing", "Shared death" };
 
 void AnchorMainMenu(WidgetInfo& info) {
     auto anchor = Anchor::Instance;
@@ -255,6 +256,15 @@ void AnchorMainMenu(WidgetInfo& info) {
                     coopStats.killsReceived, coopStats.killsDone, coopStats.killsForced, coopStats.killsGaveUp);
         ImGui::Text("Removed on spawn %u, target swaps %u, bad packets %u", coopStats.presetDead, coopStats.targetSwaps,
                     coopStats.badPackets);
+        {
+            uint8_t hm = Anchor::Instance->roomState.coopHealthMode;
+            ImGui::Text("Room setting - Link's health: %s (host's choice)", hm < healthModes.size() ? healthModes[hm] : "?");
+            ImGui::Text("Health: sent %u (+%u healing), received %u, applied %u", coopStats.healthSent,
+                        coopStats.healSent, coopStats.healthReceived, coopStats.healthApplied);
+        }
+        ImGui::Text("Bottles: sent %u, received %u, applied %u, ignored %u, same bottle counted once %u",
+                    coopStats.bottleSent, coopStats.bottleReceived, coopStats.bottleApplied, coopStats.bottleIgnored,
+                    coopStats.bottleCollapsed);
         ImGui::Text("Positions: states sent %u, received %u, enemy updates that followed the owner %u, rooms owned %u",
                     coopStats.statesSent, coopStats.statesReceived, coopStats.puppetFrames, coopStats.ownerRooms);
         ImGui::TextDisabled("Recent events (full log: coop-log.txt in the SoH folder)");
@@ -314,6 +324,19 @@ void AnchorAdminMenu(WidgetInfo& info) {
                                     .DefaultIndex(1)
                                     .LabelPosition(UIWidgets::LabelPositions::Above)
                                     .Color(THEME_COLOR))) {
+        anchor->SendPacket_UpdateRoomState();
+    }
+    if (UIWidgets::CVarCombobox("Link's Health (co-op):", CVAR_REMOTE_ANCHOR("RoomSettings.CoopHealthMode"),
+                                healthModes,
+                                UIWidgets::ComboboxOptions()
+                                    .DefaultIndex(1)
+                                    .LabelPosition(UIWidgets::LabelPositions::Above)
+                                    .Color(THEME_COLOR)
+                                    .Tooltip("Independent: each Link has its own health.\n"
+                                             "Shared damage & healing: any damage or healing one Link gets is applied "
+                                             "to all; if one dies, all die.\n"
+                                             "Shared death: health stays separate, but when one Link dies the others "
+                                             "die too."))) {
         anchor->SendPacket_UpdateRoomState();
     }
     if (UIWidgets::CVarCheckbox("Sync Items & Flags", CVAR_REMOTE_ANCHOR("RoomSettings.SyncItemsAndFlags"),

@@ -1,4 +1,5 @@
 #include "Anchor.h"
+#include "Coop.h"
 #include "soh/Enhancements/cosmetics/cosmeticsTypes.h"
 #include "soh/Enhancements/game-interactor/GameInteractor.h"
 #include "soh/frame_interpolation.h"
@@ -160,6 +161,12 @@ void Anchor::RegisterHooks() {
     COND_ID_HOOK(OnBossDefeat, ACTOR_BOSS_GANON2, isConnected, [&](void* refActor) { SendPacket_GameComplete(); });
 
     COND_HOOK(OnItemReceive, isConnected, [&](GetItemEntry itemEntry) {
+        // Co-op shared bottles: two players getting the same empty bottle at the same time must end up with one. When
+        // this one is the duplicate it is taken back right here, and it is not announced to the partners.
+        if (Coop::OnItemReceived(itemEntry.itemId == ITEM_BOTTLE, isProcessingIncomingPacket)) {
+            return;
+        }
+
         // Handle vanilla dungeon items a bit differently
         if (itemEntry.modIndex == MOD_NONE &&
             (itemEntry.itemId >= ITEM_KEY_BOSS && itemEntry.itemId <= ITEM_KEY_SMALL)) {

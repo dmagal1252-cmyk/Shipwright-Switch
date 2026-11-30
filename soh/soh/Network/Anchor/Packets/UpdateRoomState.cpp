@@ -21,7 +21,9 @@ nlohmann::json Anchor::PrepRoomState() {
         payload["showLocationsMode"] = 0;
         payload["teleportMode"] = 0;
         payload["syncItemsAndFlags"] = 0;
+        payload["coopHealthMode"] = 0;
     } else {
+        payload["coopHealthMode"] = CVarGetInteger(CVAR_REMOTE_ANCHOR("RoomSettings.CoopHealthMode"), 1);
         payload["pvpMode"] = CVarGetInteger(CVAR_REMOTE_ANCHOR("RoomSettings.PvpMode"), 1);
         payload["showLocationsMode"] = CVarGetInteger(CVAR_REMOTE_ANCHOR("RoomSettings.ShowLocationsMode"), 1);
         payload["teleportMode"] = CVarGetInteger(CVAR_REMOTE_ANCHOR("RoomSettings.TeleportMode"), 1);
@@ -49,4 +51,6 @@ void Anchor::HandlePacket_UpdateRoomState(nlohmann::json payload) {
     roomState.showLocationsMode = payload["state"]["showLocationsMode"].get<u8>();
     roomState.teleportMode = payload["state"]["teleportMode"].get<u8>();
     roomState.syncItemsAndFlags = payload["state"]["syncItemsAndFlags"].get<u8>();
+    // older builds do not send it: treat as "independent"
+    roomState.coopHealthMode = payload["state"].value("coopHealthMode", static_cast<u8>(0));
 }

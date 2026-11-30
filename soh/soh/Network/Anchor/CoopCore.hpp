@@ -94,7 +94,16 @@ struct Stats {
     uint32_t killsGaveUp = 0;
     uint32_t presetDead = 0;  // enemies removed on spawn because the partner already defeated them
     uint32_t targetSwaps = 0; // enemy updates that used the remote player as target
-    uint32_t statesSent = 0;      // ACTOR_STATE packets sent (this device owned the room's enemies)
+    uint32_t healthSent = 0;      // PLAYER_HEALTH packets sent (our Link's health changed)
+    uint32_t healthReceived = 0;
+    uint32_t healthApplied = 0;
+    uint32_t healSent = 0;        // healing noticed by watching the health value (potions, fairy, hearts)
+    uint32_t bottleSent = 0;      // PLAYER_BOTTLE packets sent (a bottle's contents changed here)
+    uint32_t bottleReceived = 0;
+    uint32_t bottleApplied = 0;
+    uint32_t bottleIgnored = 0;   // partner's change that did not fit our bottles (nothing to empty / no free bottle)
+    uint32_t bottleCollapsed = 0; // the same bottle got by both players at once, counted once
+    uint32_t statesSent = 0;     // ACTOR_STATE packets sent (this device owned the room's enemies)
     uint32_t statesReceived = 0;  // ACTOR_STATE packets received
     uint32_t puppetFrames = 0;    // enemy updates that followed the owner's position
     uint32_t ownerRooms = 0;      // times this device became the owner of a room's enemies
@@ -350,6 +359,210 @@ template <typename Fn> KillProcessStats ProcessKills(std::vector<KillEvent>& kil
     }
     return stats;
 }
+
+// MARK: - Shared health (Link's damage and healing are applied to every player of the team)
+
+constexpr int kMaxHealthDelta = 320; // 20 hearts, in the game's units of 1/16 heart
+
+namespace Json {
+
+// kill = the sender's Link just died (used by the "shared death" mode; delta is then just informative)
+inline void HealthToJson(int32_t delta, bool kill, nlohmann::json& j) {
+    j["delta"] = delta;
+    j["kill"] = kill;
+}
+
+inline bool HealthFromJson(const nlohmann::json& j, int32_t& delta, bool& kill) {
+    int64_t d;
+    if (!j.is_object() || !GetInt(j, "delta", -kMaxHealthDelta, kMaxHealthDelta, d) || d == 0) {
+        return false;
+    }
+    delta = static_cast<int32_t>(d);
+    auto it = j.find("kill");
+    kill = (it != j.end() && it->is_boolean()) ? it->get<bool>() : false;
+    return true;
+}
+
+} // namespace Json
+
+// How the room treats Link's health (chosen by the host in the Anchor menu)
+enum HealthMode : uint8_t {
+    HEALTH_INDEPENDENT = 0,  // every Link has its own health (default Anchor behaviour)
+    HEALTH_SHARED = 1,       // damage and healing are applied to everybody; whoever reaches 0 takes the others along
+    HEALTH_SHARED_DEATH = 2, // health stays separate, but when one Link dies the others die too
+};
+
+// New health after applying a shared change: never below 0 or above the capacity, and a Link that is already dead
+// (health 0) is not healed by a partner's potion.
+inline int32_t ApplyHealthDelta(int32_t health, int32_t capacity, int32_t delta) {
+    if (health <= 0 && delta > 0) {
+        return 0;
+    }
+    int32_t result = health + delta;
+    if (result < 0) {
+        result = 0;
+    }
+    if (result > capacity) {
+        result = capacity;
+    }
+    return result;
+}
+
+// Healing that does not go through Health_ChangeBy (potions, a revival fairy, the "healthAccumulator" that refills the
+// hearts a few units per frame) is noticed by watching the health value itself. A rise is reported as ONE change once
+// it has stopped rising for a few frames. Changes already reported by the game's own hook (Rebase) and changes applied
+// from the partner (Rebase) are not counted again.
+constexpr int kHealFlushFrames = 3;
+
+class HealthWatcher {
+  public:
+    // Call once per frame. Returns the amount of healing to share (0 = nothing to report yet).
+    int32_t Tick(int32_t health, int32_t frame) {
+        if (!hasLast_) {
+            last_ = health;
+            hasLast_ = true;
+            return 0;
+        }
+        if (health > last_) {
+            pending_ += health - last_;
+            lastRise_ = frame;
+        }
+        last_ = health;
+        if (pending_ > 0 && frame - lastRise_ >= kHealFlushFrames) {
+            int32_t out = pending_ > kMaxHealthDelta ? kMaxHealthDelta : pending_;
+            pending_ = 0;
+            return out;
+        }
+        return 0;
+    }
+    // The current health was already accounted for (reported by the hook, or set by a partner's packet).
+    void Rebase(int32_t health) {
+        last_ = health < 0 ? 0 : health;
+        hasLast_ = true;
+    }
+    void Reset() {
+        hasLast_ = false;
+        last_ = 0;
+        pending_ = 0;
+        lastRise_ = 0;
+    }
+    int32_t Pending() const {
+        return pending_;
+    }
+
+  private:
+    bool hasLast_ = false;
+    int32_t last_ = 0;
+    int32_t pending_ = 0;
+    int32_t lastRise_ = 0;
+};
+
+// MARK: - Bottles (what is inside the bottles is shared; a bottle that both players get is counted once)
+
+constexpr int kBottleSlots = 4;
+constexpr int64_t kBottleGrantWindowMs = 6000;
+
+// The game's item ids that matter here (passed in so this file does not depend on the game headers)
+struct BottleIds {
+    uint8_t none;     // ITEM_NONE: no bottle in that slot
+    uint8_t empty;    // ITEM_BOTTLE: bottle without contents
+    uint8_t excluded; // ITEM_LETTER_RUTO: handled by its own flags, never synchronised here
+};
+
+// A slot "state" is either an empty bottle or a bottle with contents (fairy, potion, milk, bug...)
+inline bool IsBottleState(uint8_t id, const BottleIds& ids) {
+    return id != ids.none && id != ids.excluded;
+}
+
+struct BottleChange {
+    uint8_t from = 0; // what was in the bottle (empty bottle for a fill)
+    uint8_t to = 0;   // what is in it now (empty bottle for a consumption)
+};
+
+inline bool BottleChangeValid(uint8_t from, uint8_t to, const BottleIds& ids) {
+    return from != to && IsBottleState(from, ids) && IsBottleState(to, ids);
+}
+
+// Contents that changed between two snapshots of the four bottle slots. A bottle that appears or disappears is not a
+// content change (it comes through the normal item sharing), nor is Ruto's letter.
+inline int DiffBottles(const uint8_t* prev, const uint8_t* cur, const BottleIds& ids, BottleChange* out, int maxOut) {
+    int n = 0;
+    for (int i = 0; i < kBottleSlots && n < maxOut; i++) {
+        if (BottleChangeValid(prev[i], cur[i], ids)) {
+            out[n].from = prev[i];
+            out[n].to = cur[i];
+            n++;
+        }
+    }
+    return n;
+}
+
+// The slot where a partner's change (from -> to) can be applied: the first one that holds `from`. -1 = none.
+inline int FindBottleSlot(const uint8_t* items, uint8_t from) {
+    for (int i = 0; i < kBottleSlots; i++) {
+        if (items[i] == from) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Remembers when a bottle was handed out locally and by a partner. Two players opening the same chest (or finishing the
+// same quest) at about the same time must end up with ONE bottle, not two: the second grant within the window is
+// recognised as the same bottle. Grants of the same origin (e.g. a queue replayed after reconnecting) never collapse.
+class BottleGrantWindow {
+  public:
+    void NoteLocal(int64_t nowMs) {
+        local_ = nowMs;
+    }
+    void NoteRemote(int64_t nowMs) {
+        remote_ = nowMs;
+    }
+    // A partner's bottle arrived. True = it is the bottle we just got ourselves, so it must be ignored.
+    bool CollapseRemote(int64_t nowMs) {
+        if (nowMs - local_ <= kBottleGrantWindowMs) {
+            local_ = kNever;
+            return true;
+        }
+        return false;
+    }
+    // We just got a bottle. True = a partner's identical bottle arrived a moment ago, so ours must be taken back.
+    bool CollapseLocal(int64_t nowMs) {
+        if (nowMs - remote_ <= kBottleGrantWindowMs) {
+            remote_ = kNever;
+            return true;
+        }
+        return false;
+    }
+    void Reset() {
+        local_ = kNever;
+        remote_ = kNever;
+    }
+
+  private:
+    static constexpr int64_t kNever = -(static_cast<int64_t>(1) << 60);
+    int64_t local_ = kNever;
+    int64_t remote_ = kNever;
+};
+
+namespace Json {
+
+inline void BottleToJson(uint8_t from, uint8_t to, nlohmann::json& j) {
+    j["from"] = from;
+    j["to"] = to;
+}
+
+inline bool BottleFromJson(const nlohmann::json& j, uint8_t& from, uint8_t& to) {
+    int64_t f, t;
+    if (!j.is_object() || !GetInt(j, "from", 0, 255, f) || !GetInt(j, "to", 0, 255, t)) {
+        return false;
+    }
+    from = static_cast<uint8_t>(f);
+    to = static_cast<uint8_t>(t);
+    return true;
+}
+
+} // namespace Json
 
 // MARK: - Enemy position sync (stage 3): one owner simulates, the others follow
 
