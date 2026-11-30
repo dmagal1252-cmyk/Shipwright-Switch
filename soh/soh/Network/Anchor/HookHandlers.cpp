@@ -107,6 +107,7 @@ void Anchor::RegisterHooks() {
 
     COND_HOOK(OnLoadGame, isConnected, [&](s16 fileNum) {
         justLoadedSave = true;
+        Coop::ResyncFlags();
         Coop::BackupSave(fileNum); // the file on disk is still exactly what the player saved: copy it before any sync
     });
 
@@ -117,6 +118,7 @@ void Anchor::RegisterHooks() {
     });
 
     COND_HOOK(OnFlagSet, isConnected, [&](s16 flagType, s16 flag) {
+        Coop::NoteFlagSet(flagType, flag); // keeps the quest-flag safety net from sending this one a second time
         SendPacket_SetFlag(SCENE_ID_MAX, flagType, flag);
 
         // If we're not in rando, we have to sync some of the great fairy rewards manually
@@ -137,8 +139,10 @@ void Anchor::RegisterHooks() {
         }
     });
 
-    COND_HOOK(OnFlagUnset, isConnected,
-              [&](s16 flagType, s16 flag) { SendPacket_UnsetFlag(SCENE_ID_MAX, flagType, flag); });
+    COND_HOOK(OnFlagUnset, isConnected, [&](s16 flagType, s16 flag) {
+        Coop::NoteFlagCleared(flagType, flag);
+        SendPacket_UnsetFlag(SCENE_ID_MAX, flagType, flag);
+    });
 
     COND_HOOK(OnSceneFlagSet, isConnected,
               [&](s16 sceneNum, s16 flagType, s16 flag) { SendPacket_SetFlag(sceneNum, flagType, flag); });

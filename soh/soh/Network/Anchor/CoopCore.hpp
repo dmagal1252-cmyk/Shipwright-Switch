@@ -103,6 +103,7 @@ struct Stats {
     uint32_t bottleApplied = 0;
     uint32_t bottleIgnored = 0;   // partner's change that did not fit our bottles (nothing to empty / no free bottle)
     uint32_t bottleCollapsed = 0; // the same bottle got by both players at once, counted once
+    uint32_t flagsCaught = 0;     // quest flags the safety net found set without the hooks noticing, and sent
     uint32_t savesBackedUp = 0;   // copies of the save file made before a co-op session could change it
     uint32_t statesSent = 0;     // ACTOR_STATE packets sent (this device owned the room's enemies)
     uint32_t statesReceived = 0;  // ACTOR_STATE packets received
@@ -490,6 +491,43 @@ inline std::vector<std::string> BackupsToDelete(std::vector<std::string> names, 
         out.assign(mine.begin(), mine.end() - keep);
     }
     return out;
+}
+
+// MARK: - Quest flags safety net (NPC dialogue / quest progress that the game sets without telling the sync hooks)
+//
+// Almost every quest flag (eventChkInf, itemGetInf, infTable) is set through Flags_Set* functions that already fire the
+// "flag set" hook, which sends SET_FLAG. A few places write the flag arrays directly; to be sure nothing is missed, the
+// arrays are compared every few frames and any bit that became set without the hook noticing is sent as well.
+
+constexpr int kFlagWatchIntervalFrames = 20;
+
+// Flag numbers (array index * 16 + bit, as the game numbers them) of the bits that are set in `cur` but not in `snap`.
+inline std::vector<int> NewlySetFlags(const uint16_t* snap, const uint16_t* cur, int count) {
+    std::vector<int> out;
+    for (int i = 0; i < count; i++) {
+        uint16_t added = static_cast<uint16_t>(cur[i] & ~snap[i]);
+        for (int bit = 0; added != 0 && bit < 16; bit++) {
+            if (added & (1u << bit)) {
+                out.push_back(i * 16 + bit);
+            }
+        }
+    }
+    return out;
+}
+
+// Marks one flag as already known (sent by the hook, or applied from a partner) so the safety net does not repeat it.
+inline void MarkFlagKnown(uint16_t* snap, int count, int flag) {
+    int idx = flag >> 4;
+    if (flag >= 0 && idx < count) {
+        snap[idx] = static_cast<uint16_t>(snap[idx] | (1u << (flag & 0xF)));
+    }
+}
+
+inline void MarkFlagCleared(uint16_t* snap, int count, int flag) {
+    int idx = flag >> 4;
+    if (flag >= 0 && idx < count) {
+        snap[idx] = static_cast<uint16_t>(snap[idx] & ~(1u << (flag & 0xF)));
+    }
 }
 
 // MARK: - Partner hearts (hold a button to see the other Links' health as hearts above their heads)

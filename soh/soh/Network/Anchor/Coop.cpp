@@ -64,6 +64,12 @@ HealthWatcher sHealth;
 BottleGrantWindow sBottleGrants;
 uint8_t sBottleSnap[kBottleSlots] = { 0xFF, 0xFF, 0xFF, 0xFF }; // contents of the four bottles one frame ago
 bool sBottleSnapValid = false;
+// Quest flags safety net (see CoopCore.hpp): what each flag array looked like at the last check
+constexpr int kEventWords = 14, kItemGetWords = 4, kInfWords = 29; // infTable's last row (swordless flag) is not shared
+uint16_t sSnapEvent[kEventWords];
+uint16_t sSnapItemGet[kItemGetWords];
+uint16_t sSnapInf[kInfWords];
+bool sFlagSnapValid = false;
 std::set<int> sBackedUpFiles; // save files already backed up during this connection
 bool sBackupOnConnect = false;
 
@@ -476,6 +482,7 @@ void Reset() {
     sBottleGrants.Reset();
     sBottleSnapValid = false;
     sBackedUpFiles.clear();
+    sFlagSnapValid = false;
 }
 
 const Stats& GetStats() {
@@ -808,6 +815,69 @@ void RequestBackupOnConnect() {
     sBackupOnConnect = true;
 }
 
+void ResyncFlags() {
+    std::memcpy(sSnapEvent, gSaveContext.eventChkInf, sizeof(sSnapEvent));
+    std::memcpy(sSnapItemGet, gSaveContext.itemGetInf, sizeof(sSnapItemGet));
+    std::memcpy(sSnapInf, gSaveContext.infTable, sizeof(sSnapInf));
+    sFlagSnapValid = true;
+}
+
+void NoteFlagSet(int flagType, int flag) {
+    if (flagType == FLAG_EVENT_CHECK_INF) {
+        MarkFlagKnown(sSnapEvent, kEventWords, flag);
+    } else if (flagType == FLAG_ITEM_GET_INF) {
+        MarkFlagKnown(sSnapItemGet, kItemGetWords, flag);
+    } else if (flagType == FLAG_INF_TABLE) {
+        MarkFlagKnown(sSnapInf, kInfWords, flag);
+    }
+}
+
+void NoteFlagCleared(int flagType, int flag) {
+    if (flagType == FLAG_EVENT_CHECK_INF) {
+        MarkFlagCleared(sSnapEvent, kEventWords, flag);
+    } else if (flagType == FLAG_ITEM_GET_INF) {
+        MarkFlagCleared(sSnapItemGet, kItemGetWords, flag);
+    } else if (flagType == FLAG_INF_TABLE) {
+        MarkFlagCleared(sSnapInf, kInfWords, flag);
+    }
+}
+
+// Every few frames: any quest flag that is now set but was not seen by the hooks is sent like a hooked one
+void TickQuestFlags() {
+    if (!ItemSharingEnabled()) {
+        sFlagSnapValid = false;
+        return;
+    }
+    if (!sFlagSnapValid) {
+        ResyncFlags();
+        return;
+    }
+    if (gPlayState->gameplayFrames % kFlagWatchIntervalFrames != 0) {
+        return;
+    }
+
+    struct Watched {
+        int type;
+        uint16_t* snap;
+        const uint16_t* cur;
+        int count;
+        const char* name;
+    };
+    const Watched watched[] = {
+        { FLAG_EVENT_CHECK_INF, sSnapEvent, gSaveContext.eventChkInf, kEventWords, "eventChkInf" },
+        { FLAG_ITEM_GET_INF, sSnapItemGet, gSaveContext.itemGetInf, kItemGetWords, "itemGetInf" },
+        { FLAG_INF_TABLE, sSnapInf, gSaveContext.infTable, kInfWords, "infTable" },
+    };
+    for (const Watched& w : watched) {
+        for (int flag : NewlySetFlags(w.snap, w.cur, w.count)) {
+            Anchor::Instance->SendPacket_SetFlag(SCENE_ID_MAX, static_cast<s16>(w.type), static_cast<s16>(flag));
+            sStats.flagsCaught++;
+            CoopLog("quest flag %s 0x%X was set without the hooks noticing: sent to the team", w.name, flag);
+        }
+        std::memcpy(w.snap, w.cur, sizeof(uint16_t) * w.count); // also forgets cleared bits, so a re-set is seen again
+    }
+}
+
 void TickHeartsButton(); // partner hearts, further down
 
 void OnFrame() {
@@ -819,6 +889,7 @@ void OnFrame() {
         BackupSave(gSaveContext.fileNum);
     }
     TickBottles();
+    TickQuestFlags();
     TickHealing();
     TickHeartsButton();
 }

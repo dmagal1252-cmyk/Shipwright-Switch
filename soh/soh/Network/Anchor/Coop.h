@@ -52,7 +52,12 @@ bool OnPartnerBottleGrant();                               // true = ignore it, 
 // items / flags can be written into it. The connect-time request is carried out on the game thread (OnFrame).
 void BackupSave(int fileNum);
 void RequestBackupOnConnect();
-void ResyncBottles(); // after something changed the inventory on purpose (team state, partner's item)
+void ResyncBottles();
+// Quest flags safety net: a hooked flag was set / cleared (keeps the snapshot in step), or the flags were changed on
+// purpose (team state): forget what the snapshot knew.
+void NoteFlagSet(int flagType, int flag);
+void NoteFlagCleared(int flagType, int flag);
+void ResyncFlags(); // after something changed the inventory on purpose (team state, partner's item)
 
 // Incoming packets (game thread)
 void HandleRemoteState(const nlohmann::json& payload);
