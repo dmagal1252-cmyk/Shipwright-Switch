@@ -457,6 +457,82 @@ class HealthWatcher {
     int32_t lastRise_ = 0;
 };
 
+// MARK: - Partner hearts (hold a button to see the other Links' health as hearts above their heads)
+
+constexpr int kHeartUnits = 16;      // one heart = 16 health units
+constexpr int kMaxHeartsShown = 20;  // the game never goes beyond 20 hearts
+constexpr int kHeartsPerRow = 10;
+constexpr int64_t kHeartsLingerMs = 2500; // the hearts stay a moment after the button is released
+
+enum class HeartKind { Full, Partial, Empty };
+
+struct HeartLayout {
+    int total = 0;    // hearts in the container (health capacity)
+    int full = 0;     // completely filled hearts
+    int fraction = 0; // units (1..15) filling the next, partial heart; 0 = no partial heart
+};
+
+inline HeartLayout LayoutHearts(int health, int capacity) {
+    HeartLayout l;
+    if (capacity < 0) {
+        capacity = 0;
+    }
+    l.total = capacity / kHeartUnits;
+    if (l.total > kMaxHeartsShown) {
+        l.total = kMaxHeartsShown;
+    }
+    if (health < 0) {
+        health = 0;
+    }
+    if (health > l.total * kHeartUnits) {
+        health = l.total * kHeartUnits;
+    }
+    l.full = health / kHeartUnits;
+    l.fraction = health % kHeartUnits;
+    return l;
+}
+
+inline HeartKind KindOfHeart(const HeartLayout& l, int index) {
+    if (index < l.full) {
+        return HeartKind::Full;
+    }
+    if (index == l.full && l.fraction > 0) {
+        return HeartKind::Partial;
+    }
+    return HeartKind::Empty;
+}
+
+// Which partial texture the game uses for `fraction` units: 0 = quarter (1..5), 1 = half (6..10), 2 = three quarters (11..15)
+inline int PartialTextureIndex(int fraction) {
+    if (fraction <= 5) {
+        return 0;
+    }
+    return fraction <= 10 ? 1 : 2;
+}
+
+// Position of heart `index` in the block above the head, in heart units: x centered per row, rows stacked upward.
+struct HeartSlot {
+    float x = 0; // heart units (multiply by the spacing); 0 = centre of the row
+    int row = 0;
+};
+
+inline HeartSlot SlotOfHeart(int total, int index) {
+    HeartSlot s;
+    s.row = index / kHeartsPerRow;
+    int inRow = total - s.row * kHeartsPerRow;
+    if (inRow > kHeartsPerRow) {
+        inRow = kHeartsPerRow;
+    }
+    s.x = (index % kHeartsPerRow) - (inRow - 1) / 2.0f;
+    return s;
+}
+
+// The hearts are visible while the button is held and for a moment afterwards. `until` is the time (ms) up to which they
+// stay visible; returns the new `until`.
+inline int64_t HeartsVisibleUntil(bool buttonDown, int64_t nowMs, int64_t until) {
+    return buttonDown ? nowMs + kHeartsLingerMs : until;
+}
+
 // MARK: - Bottles (what is inside the bottles is shared; a bottle that both players get is counted once)
 
 constexpr int kBottleSlots = 4;

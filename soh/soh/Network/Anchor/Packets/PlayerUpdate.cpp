@@ -66,6 +66,8 @@ void Anchor::SendPacket_PlayerUpdate() {
     payload["unk_862"] = player->unk_862;
     payload["unk_85C"] = player->unk_85C;
     payload["actionVar1"] = player->av1.actionVar1;
+    payload["health"] = gSaveContext.health;
+    payload["healthCapacity"] = gSaveContext.healthCapacity;
     payload["quiet"] = true;
 
     for (auto& [clientId, client] : clients) {
@@ -113,5 +115,7 @@ void Anchor::HandlePacket_PlayerUpdate(nlohmann::json payload) {
         client.unk_862 = payload.value("unk_862", (s16)0);
         client.unk_85C = payload.value("unk_85C", (f32)0);
         client.actionVar1 = payload.value("actionVar1", (s8)0);
+        client.health = payload.value("health", (s16)0);
+        client.healthCapacity = payload.value("healthCapacity", (s16)0);
     }
 }

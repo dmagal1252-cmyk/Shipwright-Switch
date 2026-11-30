@@ -58,6 +58,8 @@ typedef struct {
     u8 ocarinaNote;
     f32 ocarinaModulator;
     s8 ocarinaBend;
+    s16 health;         // co-op: shown as hearts above the head while the "show hearts" button is held
+    s16 healthCapacity;
 
     // Ptr to the dummy player
     Player* player;

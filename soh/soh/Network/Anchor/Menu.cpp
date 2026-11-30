@@ -17,6 +17,11 @@ static const char* pvpModes[3] = { "Off", "On", "On + Friendly Fire" };
 static std::vector<const char*> teleportModes = { "None", "Team Only", "All" };
 static std::vector<const char*> showLocationsModes = { "None", "Team Only", "All" };
 static std::vector<const char*> healthModes = { "Independent", "Shared damage & healing", "Shared death" };
+// Order must match HeartsButton in Coop.cpp
+static std::vector<const char*> heartsButtons = { "L3 (press the left stick)", "R3 (press the right stick)",
+                                                  "Back / Select",             "D-Pad Up",
+                                                  "D-Pad Down",                "Keyboard: H",
+                                                  "Always shown" };
 
 void AnchorMainMenu(WidgetInfo& info) {
     auto anchor = Anchor::Instance;
@@ -245,6 +250,15 @@ void AnchorMainMenu(WidgetInfo& info) {
                                 .Color(THEME_COLOR)
                                 .DefaultValue(true)
                                 .Tooltip("Same as above for bosses. Turn this off if a boss fight behaves strangely."));
+
+    UIWidgets::CVarCombobox("Show Partners' Hearts Button:", CVAR_REMOTE_ANCHOR("Coop.HeartsButton"), heartsButtons,
+                            UIWidgets::ComboboxOptions()
+                                .DefaultIndex(0)
+                                .LabelPosition(UIWidgets::LabelPositions::Above)
+                                .Color(THEME_COLOR)
+                                .Tooltip("Hold this button to see the other Links' health, as hearts above their "
+                                         "heads. The hearts stay for a couple of seconds after you let go. Default: L3 "
+                                         "(press the left stick). Pick 'Always shown' if your controller has no L3."));
 
     if (ImGui::TreeNode("Co-op status")) {
         const CoopCore::Stats& coopStats = Coop::GetStats();

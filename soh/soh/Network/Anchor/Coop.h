@@ -38,6 +38,7 @@ void OnSceneSpawnActors();
 void OnActorUpdated(void* actor);
 void OnLocalHealthChange(int16_t amount);
 void OnFrame(); // once per frame: bottle contents and healing that the game does not report by itself
+void DrawPartnerHearts(); // end of the world drawing: partners' hearts while the "show hearts" button is held
 void* EnemyTargetOverride(void* enemyActor, void* localPlayerActor);
 
 // Shared bottles: the game handed an item to our Link / a partner's GIVE_ITEM for an empty bottle arrived.

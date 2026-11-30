@@ -12,9 +12,12 @@
 #include <mutex>
 #include <set>
 
+#include <SDL2/SDL.h>
 #include <ship/Context.h>
 
 #include "soh/ActorDB.h"
+#include "soh/ShipUtils.h"
+#include "soh/frame_interpolation.h"
 #include "soh/Enhancements/game-interactor/GameInteractor.h"
 #include "soh/Enhancements/game-interactor/GameInteractor_Hooks.h"
 #include "soh/Notification/Notification.h"
@@ -25,6 +28,8 @@ extern "C" {
 #include "macros.h"
 #include "variables.h"
 #include "functions.h"
+#include "soh/cvar_prefixes.h"
+#include "textures/parameter_static/parameter_static.h"
 extern PlayState* gPlayState;
 }
 
@@ -728,12 +733,15 @@ void ResyncBottles() {
     }
 }
 
+void TickHeartsButton(); // partner hearts, further down
+
 void OnFrame() {
     if (Anchor::Instance == nullptr || gPlayState == nullptr) {
         return;
     }
     TickBottles();
     TickHealing();
+    TickHeartsButton();
 }
 
 // An item was handed to our Link (Item_Give). `fromPartner` = it is the replay of a GIVE_ITEM packet.
@@ -1215,6 +1223,172 @@ void* EnemyTargetOverride(void* enemyPtr, void* localPlayerPtr) {
     return best;
 }
 
+// MARK: - Partner hearts
+//
+// A button (chosen in the Anchor menu, L3 by default) shows the other Links' health as hearts over their heads, for as
+// long as it is held and a moment afterwards. Drawn as billboards in the world (like the name tags), with the same
+// heart textures and colours as the game's own life meter.
+
+namespace {
+
+enum HeartsButton : int {
+    HEARTS_BTN_L3 = 0,
+    HEARTS_BTN_R3 = 1,
+    HEARTS_BTN_BACK = 2,
+    HEARTS_BTN_DPAD_UP = 3,
+    HEARTS_BTN_DPAD_DOWN = 4,
+    HEARTS_BTN_KEY_H = 5,
+    HEARTS_BTN_ALWAYS = 6,
+    HEARTS_BTN_COUNT
+};
+
+int64_t sHeartsVisibleUntil = 0;
+Vtx sHeartQuad[4];
+bool sHeartQuadReady = false;
+
+bool HeartsButtonDown() {
+    int which = CVarGetInteger(CVAR_REMOTE_ANCHOR("Coop.HeartsButton"), HEARTS_BTN_L3);
+    if (which == HEARTS_BTN_ALWAYS) {
+        return true;
+    }
+    if (which == HEARTS_BTN_KEY_H) {
+        const Uint8* keys = SDL_GetKeyboardState(nullptr);
+        return keys != nullptr && keys[SDL_SCANCODE_H] != 0;
+    }
+
+    SDL_GameControllerButton button = SDL_CONTROLLER_BUTTON_LEFTSTICK;
+    switch (which) {
+        case HEARTS_BTN_R3:
+            button = SDL_CONTROLLER_BUTTON_RIGHTSTICK;
+            break;
+        case HEARTS_BTN_BACK:
+            button = SDL_CONTROLLER_BUTTON_BACK;
+            break;
+        case HEARTS_BTN_DPAD_UP:
+            button = SDL_CONTROLLER_BUTTON_DPAD_UP;
+            break;
+        case HEARTS_BTN_DPAD_DOWN:
+            button = SDL_CONTROLLER_BUTTON_DPAD_DOWN;
+            break;
+        default:
+            break;
+    }
+
+    // Any controller the game has open (the game opens them through SDL as well)
+    int count = SDL_NumJoysticks();
+    for (int i = 0; i < count; i++) {
+        SDL_GameController* controller = SDL_GameControllerFromInstanceID(SDL_JoystickGetDeviceInstanceID(i));
+        if (controller != nullptr && SDL_GameControllerGetButton(controller, button) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void DrawOneHeartRow(const AnchorClient& client, float baseY) {
+    HeartLayout layout = LayoutHearts(client.health, client.healthCapacity);
+    if (layout.total <= 0) {
+        return;
+    }
+
+    static void* const kPartialTextures[3] = { (void*)gHeartQuarterTex, (void*)gHeartHalfTex,
+                                               (void*)gHeartThreeQuarterTex };
+    const float scale = 0.7f;
+    const float spacing = 14.0f; // in heart pixels (a heart is 16 wide)
+    const bool mirrored = CVarGetInteger(CVAR_ENHANCEMENT("MirroredWorld"), 0) != 0;
+    GraphicsContext* gfxCtx = gPlayState->state.gfxCtx;
+    Actor* actor = &client.player->actor;
+
+    OPEN_DISPS(gfxCtx);
+    for (int i = 0; i < layout.total; i++) {
+        HeartSlot slot = SlotOfHeart(layout.total, i);
+        HeartKind kind = KindOfHeart(layout, i);
+
+        FrameInterpolation_RecordOpenChild(actor, 0x4800 + i);
+
+        Matrix_Translate(actor->world.pos.x, baseY, actor->world.pos.z, MTXMODE_NEW);
+        Matrix_ReplaceRotation(&gPlayState->billboardMtxF);
+        Matrix_Scale(scale * (mirrored ? -1.0f : 1.0f), -scale, 1.0f, MTXMODE_APPLY);
+        // the quad spans local y 0..16 (flipped by the negative scale): -16 puts its bottom edge on the row's baseline
+        Matrix_Translate(slot.x * spacing - 8.0f, -16.0f - slot.row * spacing, 0.0f, MTXMODE_APPLY);
+        gSPMatrix(POLY_XLU_DISP++, MATRIX_NEWMTX(gfxCtx), G_MTX_PUSH | G_MTX_LOAD | G_MTX_MODELVIEW);
+
+        // Same colours and combiners as HealthMeter_Draw: full / empty hearts, and the partial one
+        gDPPipeSync(POLY_XLU_DISP++);
+        gDPSetPrimColor(POLY_XLU_DISP++, 0, 0, HEARTS_PRIM_R, HEARTS_PRIM_G, HEARTS_PRIM_B, 255);
+        gDPSetEnvColor(POLY_XLU_DISP++, HEARTS_ENV_R, HEARTS_ENV_G, HEARTS_ENV_B, 255);
+        void* texture = (void*)gHeartEmptyTex;
+        if (kind == HeartKind::Partial) {
+            texture = kPartialTextures[PartialTextureIndex(layout.fraction)];
+            gDPSetCombineLERP(POLY_XLU_DISP++, ENVIRONMENT, PRIMITIVE, TEXEL0, PRIMITIVE, TEXEL0, 0, PRIMITIVE, 0,
+                              ENVIRONMENT, PRIMITIVE, TEXEL0, PRIMITIVE, TEXEL0, 0, PRIMITIVE, 0);
+        } else {
+            texture = kind == HeartKind::Full ? (void*)gHeartFullTex : (void*)gHeartEmptyTex;
+            gDPSetCombineLERP(POLY_XLU_DISP++, PRIMITIVE, ENVIRONMENT, TEXEL0, ENVIRONMENT, TEXEL0, 0, PRIMITIVE, 0,
+                              PRIMITIVE, ENVIRONMENT, TEXEL0, ENVIRONMENT, TEXEL0, 0, PRIMITIVE, 0);
+        }
+        gDPLoadTextureBlock(POLY_XLU_DISP++, texture, G_IM_FMT_IA, G_IM_SIZ_8b, 16, 16, 0,
+                            G_TX_NOMIRROR | G_TX_CLAMP, G_TX_NOMIRROR | G_TX_CLAMP, G_TX_NOMASK, G_TX_NOMASK,
+                            G_TX_NOLOD, G_TX_NOLOD);
+        gSPVertex(POLY_XLU_DISP++, (uintptr_t)sHeartQuad, 4, 0);
+        gSP1Quadrangle(POLY_XLU_DISP++, 0, 2, 3, 1, 0);
+        gSPPopMatrix(POLY_XLU_DISP++, G_MTX_MODELVIEW);
+
+        FrameInterpolation_RecordCloseChild();
+    }
+    CLOSE_DISPS(gfxCtx);
+}
+
+} // namespace
+
+// Once per frame (OnGameFrameUpdate): is the button down? Keeps the hearts visible for a moment.
+void TickHeartsButton() {
+    if (Anchor::Instance == nullptr || gPlayState == nullptr) {
+        return;
+    }
+    sHeartsVisibleUntil = HeartsVisibleUntil(HeartsButtonDown(), NowMs(), sHeartsVisibleUntil);
+}
+
+// At the end of the world drawing (OnPlayDrawEnd)
+void DrawPartnerHearts() {
+    Anchor* anchor = Anchor::Instance;
+    if (anchor == nullptr || gPlayState == nullptr || !anchor->IsSaveLoaded() || NowMs() > sHeartsVisibleUntil) {
+        return;
+    }
+
+    if (!sHeartQuadReady) {
+        std::memset(sHeartQuad, 0, sizeof(sHeartQuad));
+        Ship_CreateQuadVertexGroup(sHeartQuad, 0, 0, 16, 16, 0);
+        sHeartQuadReady = true;
+    }
+
+    bool setup = false;
+    for (auto& [clientId, client] : anchor->clients) {
+        if (client.self || !client.online || !client.isSaveLoaded || client.player == nullptr ||
+            client.sceneNum != gPlayState->sceneNum || client.healthCapacity < kHeartUnits) {
+            continue;
+        }
+
+        if (!setup) {
+            setup = true;
+            GraphicsContext* gfxCtx = gPlayState->state.gfxCtx;
+            OPEN_DISPS(gfxCtx);
+            POLY_XLU_DISP = Gfx_SetupDL_39(POLY_XLU_DISP);
+            gSPClearGeometryMode(POLY_XLU_DISP++, G_ZBUFFER); // visible through walls while the button is held
+            gDPSetAlphaCompare(POLY_XLU_DISP++, G_AC_NONE);
+            CLOSE_DISPS(gfxCtx);
+        }
+
+        // Just above the name tag (which sits 16 units over the highest of position / focus point)
+        Actor* actor = &client.player->actor;
+        float y = actor->world.pos.y;
+        if (actor->flags & ACTOR_FLAG_ATTENTION_ENABLED) {
+            y = std::max(y, actor->focus.pos.y);
+        }
+        DrawOneHeartRow(client, y + 16.0f + 20.0f);
+    }
+}
+
 } // namespace Coop
 
 // MARK: - Hook registration
@@ -1231,6 +1405,7 @@ void Anchor::RegisterCoopHooks() {
     COND_HOOK(OnActorUpdate, isConnected, [](void* actor) { Coop::OnActorUpdated(actor); });
     COND_HOOK(OnPlayerHealthChange, isConnected, [](int16_t amount) { Coop::OnLocalHealthChange(amount); });
     COND_HOOK(OnGameFrameUpdate, isConnected, []() { Coop::OnFrame(); });
+    COND_HOOK(OnPlayDrawEnd, isConnected, []() { Coop::DrawPartnerHearts(); });
 
     GameInteractor_SetActorTargetOverride(isConnected ? &Coop::EnemyTargetOverride : nullptr);
 }
