@@ -2068,6 +2068,8 @@ void TickWebs() {
             tracked.iy = static_cast<int32_t>(std::lround(actor->home.pos.y));
             tracked.iz = static_cast<int32_t>(std::lround(actor->home.pos.z));
             tracked.state = WebState(web); // as it is born (a web that is already going: nothing to announce)
+            CoopLog("web seen: home=(%d,%d,%d) idx=%d %s flag=0x%X", tracked.ix, tracked.iy, tracked.iz, tracked.index,
+                    web->dyna.actor.params == 0 ? "floor" : "wall", web->isDestroyedSwitchFlag);
         }
 
         const int state = WebState(web);
@@ -2164,6 +2166,7 @@ void TickLifts() {
             tracked.iy = static_cast<int32_t>(std::lround(actor->home.pos.y));
             tracked.iz = static_cast<int32_t>(std::lround(actor->home.pos.z));
             tracked.state = LiftState(lift);
+            CoopLog("platform seen: home=(%d,%d,%d) idx=%d", tracked.ix, tracked.iy, tracked.iz, tracked.index);
         }
         const int state = LiftState(lift);
         if (state == 0 && lift->actionFunc == ObjLift_Wait) {
