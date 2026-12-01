@@ -60,7 +60,7 @@ constexpr int kMaxSentPerFrame = 24;  // outgoing damage packets per frame
 
 std::recursive_mutex sMutex;
 int64_t NowMs(); // (defined further down)
-RuntimeDeadMemory sRuntimeDead(4000, 64); // defeats of enemies created while playing (no key): by place
+std::map<Actor*, int64_t> sRemoteRuntime; // enemies created while playing that the PARTNER hit / killed here (exact copy)
 DeadKeySet sAnnounced;  // defeats already communicated (sent or received) for the current incarnation of the enemy
 DeadKeySet sRemoteDead; // defeats the partner reported for enemies that are not loaded here (yet)
 std::vector<HitEvent> sHits;
@@ -194,6 +194,14 @@ Actor* FindActor(const ActorKey& key) {
         }
     }
     return nullptr;
+}
+
+void MarkRemoteRuntime(Actor* actor) {
+    const int64_t now = NowMs();
+    for (auto it = sRemoteRuntime.begin(); it != sRemoteRuntime.end();) {
+        it = (now - it->second > 6000) ? sRemoteRuntime.erase(it) : std::next(it);
+    }
+    sRemoteRuntime[actor] = now;
 }
 
 // The local copy of an enemy that has no index (created while playing): the nearest of that kind near where the partner
@@ -577,7 +585,7 @@ void Reset() {
     sLastClientScene.clear();
     sAnnounced.Clear();
     sRemoteDead.Clear();
-    sRuntimeDead.Clear();
+    sRemoteRuntime.clear();
     sHits.clear();
     sKills.clear();
     sLethalTargets.clear();
@@ -721,11 +729,9 @@ void OnLocalDefeat(void* actorPtr) {
         kill.py = static_cast<int32_t>(actor->world.pos.y);
         kill.pz = static_cast<int32_t>(actor->world.pos.z);
         std::lock_guard<std::recursive_mutex> lock(sMutex);
-        sRuntimeDead.Expire(NowMs());
-        if (sRuntimeDead.IsDead(key.actorId, kill.px, kill.py, kill.pz, 60)) {
-            return; // the copy we removed because the partner's died: not announced back
+        if (sRemoteRuntime.erase(actor) != 0) {
+            return; // this very copy died because of the partner's hits / defeat: the partner knows, no echo
         }
-        sRuntimeDead.Mark(key.actorId, kill.px, kill.py, kill.pz, NowMs());
         kill.key = key;
         Anchor::Instance->SendPacket_ActorDefeated(kill);
         sStats.killsSent++;
@@ -1411,11 +1417,6 @@ void HandleRemoteDefeated(const nlohmann::json& payload) {
     std::lock_guard<std::recursive_mutex> lock(sMutex);
     if (kill.byPos) {
         // An enemy created while playing: the nearest copy of that kind here dies (nothing to remember if it is not here)
-        sRuntimeDead.Expire(NowMs());
-        if (sRuntimeDead.IsDead(kill.key.actorId, kill.px, kill.py, kill.pz, 60)) {
-            return;
-        }
-        sRuntimeDead.Mark(kill.key.actorId, kill.px, kill.py, kill.pz, NowMs());
         if (kill.key.scene == gPlayState->sceneNum &&
             FindActorFor(kill.key, true, kill.px, kill.py, kill.pz) != nullptr) {
             PushBounded(sKills, kill, kMaxPendingKills);
@@ -2095,7 +2096,6 @@ void TickHostWorld() {
 
 void TickWorld() {
     if (!WorldSyncActive()) {
-        sRuntimeDead.Expire(NowMs());
         sSceneryPending.clear();
         sGhostRequests.clear();
         sBombNet.clear();
@@ -2372,6 +2372,7 @@ bool ShareWorldEnabled() {
 
 void OnWorldSceneInit() {
     std::lock_guard<std::recursive_mutex> lock(sMutex);
+    sRemoteRuntime.clear();
     sSceneryPending.clear();
     sGhostRequests.clear();
     sBombNet.clear();
@@ -2663,6 +2664,9 @@ void OnCollisionStage(int32_t stage) {
     // Defeats first: they use the lethal override and the fake-hit slots
     KillProcessStats killStats = ProcessKills(sKills, [&](KillEvent& kill, KillAction action) {
         Actor* actor = FindActorFor(kill.key, kill.byPos, kill.px, kill.py, kill.pz);
+        if (actor != nullptr && kill.byPos) {
+            MarkRemoteRuntime(actor); // its death is the partner's doing: not announced back
+        }
         if (actor == nullptr) {
             CoopLog("defeat %s: local copy is gone (after %d frames)", KeyLabel(kill.key).c_str(), kill.frames);
             return KillStep::Gone;
@@ -2700,6 +2704,9 @@ void OnCollisionStage(int32_t stage) {
     HitProcessStats hitStats = ProcessHits(sHits, [&](HitEvent& hit) {
         Actor* actor = FindActorFor(hit.key, hit.byPos, hit.px, hit.py, hit.pz);
         HitResult result = actor == nullptr ? HitResult::NotFound : InjectHit(actor, hit, false);
+        if (result == HitResult::Applied && hit.byPos && actor != nullptr) {
+            MarkRemoteRuntime(actor); // if this copy dies of the partner's hits, the partner's own copy dies too
+        }
         if (result == HitResult::Applied) {
             CoopLog("applied hit %s elem=%d flags=%08X (health before=%u)", KeyLabel(hit.key).c_str(), hit.elem,
                     static_cast<unsigned>(hit.dmgFlags),
