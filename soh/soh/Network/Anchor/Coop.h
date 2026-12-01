@@ -45,6 +45,11 @@ void OnLocalDefeat(void* actor);
 void OnSceneSpawnActors();
 void OnActorUpdated(void* actor);
 void OnLocalHealthChange(int16_t amount);
+void OnWorldActorKilled(void* actor);  // Actor_Kill: scenery (grass, pots, rocks, crates) that broke by itself
+void OnWorldActorSpawned(void* actor); // an actor was spawned: scenery that the team already broke does not come back
+void OnWorldSceneInit();               // a scene is loading: forget which room the world bookkeeping refers to
+void HandleRemoteScenery(const nlohmann::json& payload);
+void HandleRemoteBomb(const nlohmann::json& payload);
 void OnFrame(); // once per frame: bottle contents and healing that the game does not report by itself
 void DrawPartnerHearts(); // end of the world drawing: partners' hearts while the "show hearts" button is held
 void* EnemyTargetOverride(void* enemyActor, void* localPlayerActor);

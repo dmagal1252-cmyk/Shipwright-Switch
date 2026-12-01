@@ -29,6 +29,9 @@ void Anchor::SendPacket_UpdateTeamState() {
     if (!IsSaveLoaded() || !roomState.syncItemsAndFlags) {
         return;
     }
+    if (IsWorldGuest()) {
+        return; // the host's world is the team's world: a guest never pushes its own save over it
+    }
 
     json payload;
     payload["type"] = UPDATE_TEAM_STATE;
@@ -132,7 +135,10 @@ void Anchor::HandlePacket_UpdateTeamState(nlohmann::json payload) {
     //     return;
     // }
 
-    if (payload.contains("state")) {
+    // The host's save is the world of the team: the host never takes a state from the server (it could be an old one),
+    // and a guest takes the host's world as it is (see "adoptHostWorld" below)
+    const bool adoptHostWorld = IsWorldGuest();
+    if (payload.contains("state") && !payload["state"].empty() && !IsWorldHost()) {
         SaveContext loadedData = payload["state"].get<SaveContext>();
 
         gSaveContext.healthCapacity = loadedData.healthCapacity;
@@ -177,25 +183,33 @@ void Anchor::HandlePacket_UpdateTeamState(nlohmann::json payload) {
             }
         }
 
+        // Guests of an online host take the host's flags exactly (a flag the host does not have is dropped: otherwise the
+        // two worlds disagree, e.g. a wall this save broke but the host's world still has). Everyone else only adds.
         for (int i = 0; i < 14; i++) {
-            gSaveContext.eventChkInf[i] |= loadedData.eventChkInf[i];
+            gSaveContext.eventChkInf[i] =
+                adoptHostWorld ? loadedData.eventChkInf[i] : (gSaveContext.eventChkInf[i] | loadedData.eventChkInf[i]);
         }
 
         for (int i = 0; i < 4; i++) {
-            gSaveContext.itemGetInf[i] |= loadedData.itemGetInf[i];
+            gSaveContext.itemGetInf[i] =
+                adoptHostWorld ? loadedData.itemGetInf[i] : (gSaveContext.itemGetInf[i] | loadedData.itemGetInf[i]);
         }
 
         // Skip last row of infTable, don't want to sync swordless flag
         for (int i = 0; i < 29; i++) {
-            gSaveContext.infTable[i] |= loadedData.infTable[i];
+            gSaveContext.infTable[i] =
+                adoptHostWorld ? loadedData.infTable[i] : (gSaveContext.infTable[i] | loadedData.infTable[i]);
         }
 
         for (int i = 0; i < ceil((RAND_INF_MAX + 15) / 16); i++) {
-            gSaveContext.ship.randomizerInf[i] |= loadedData.ship.randomizerInf[i];
+            gSaveContext.ship.randomizerInf[i] =
+                adoptHostWorld ? loadedData.ship.randomizerInf[i]
+                               : (gSaveContext.ship.randomizerInf[i] | loadedData.ship.randomizerInf[i]);
         }
 
         for (int i = 0; i < 6; i++) {
-            gSaveContext.gsFlags[i] |= loadedData.gsFlags[i];
+            gSaveContext.gsFlags[i] =
+                adoptHostWorld ? loadedData.gsFlags[i] : (gSaveContext.gsFlags[i] | loadedData.gsFlags[i]);
         }
 
         gSaveContext.ship.stats.firstInput = loadedData.ship.stats.firstInput;
@@ -303,7 +317,7 @@ void Anchor::HandlePacket_UpdateTeamState(nlohmann::json payload) {
         }
 
         Notification::Emit({
-            .message = "Save updated from team",
+            .message = adoptHostWorld ? "Entered the host's world (save updated from the host)" : "Save updated from team",
         });
     }
 

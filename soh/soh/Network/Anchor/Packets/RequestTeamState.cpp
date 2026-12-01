@@ -31,5 +31,5 @@ void Anchor::HandlePacket_RequestTeamState(nlohmann::json payload) {
         return;
     }
 
-    SendPacket_UpdateTeamState();
+    SendPacket_UpdateTeamState(); // (does nothing on a guest: only the host answers, so the world is always the host's)
 }

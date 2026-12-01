@@ -230,6 +230,13 @@ void AnchorMainMenu(WidgetInfo& info) {
                                 .Tooltip("Hits you land on an enemy or boss are replayed on your teammates' copy of "
                                          "that enemy, and enemies you defeat die for them too. Every player in the "
                                          "team needs a co-op build with this option on."));
+    UIWidgets::CVarCheckbox("Share Scenery & Bombs", CVAR_REMOTE_ANCHOR("Coop.ShareWorld"),
+                            UIWidgets::CheckboxOptions()
+                                .Color(THEME_COLOR)
+                                .DefaultValue(true)
+                                .Tooltip("Grass, pots, rocks and crates you break break for your teammates too, and "
+                                         "bombs and bombchus you throw or place appear (and explode, breaking walls "
+                                         "and enemies) on their screens. Needs a co-op build on every device."));
     UIWidgets::CVarCheckbox("Enemies Target Both Players (experimental)", CVAR_REMOTE_ANCHOR("Coop.EnemiesTargetBoth"),
                             UIWidgets::CheckboxOptions()
                                 .Color(THEME_COLOR)
@@ -269,6 +276,9 @@ void AnchorMainMenu(WidgetInfo& info) {
                     coopStats.hitsNotFound, coopStats.hitsNoCollider);
         ImGui::Text("Defeats: sent %u, received %u, done %u, forced %u, gave up %u", coopStats.killsSent,
                     coopStats.killsReceived, coopStats.killsDone, coopStats.killsForced, coopStats.killsGaveUp);
+        ImGui::Text("Scenery: broken here %u, reported by partners %u, applied %u, removed on spawn %u", coopStats.sceneryOut,
+                    coopStats.sceneryIn, coopStats.sceneryBroken, coopStats.sceneryRemoved);
+        ImGui::Text("Bombs: thrown here %u, partners' bombs spawned here %u", coopStats.bombsOut, coopStats.bombsIn);
         ImGui::Text("Removed on spawn %u, target swaps %u, bad packets %u", coopStats.presetDead, coopStats.targetSwaps,
                     coopStats.badPackets);
         {

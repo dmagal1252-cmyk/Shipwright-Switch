@@ -21,6 +21,10 @@
 
 #include <string.h>
 #include <stdlib.h>
+
+// Co-op: the actor whose own update function is running right now (NULL outside the actor update loop). Lets the
+// co-op layer tell "this pot broke" (killed from its own update) from "its spawner / the room removed it".
+Actor* gCoopUpdatingActor = NULL;
 #include <assert.h>
 #include <libultraship/bridge/consolevariablebridge.h>
 
@@ -2714,7 +2718,10 @@ void Actor_UpdateAll(PlayState* play, ActorContext* actorCtx) {
                             actorCtx->actorLists[ACTORCAT_PLAYER].head = coopTarget;
                         }
 
+                        Actor* coopPrevUpdating = gCoopUpdatingActor;
+                        gCoopUpdatingActor = actor;
                         actor->update(actor, play);
+                        gCoopUpdatingActor = coopPrevUpdating;
 
                         if (coopTarget != NULL) {
                             actorCtx->actorLists[ACTORCAT_PLAYER].head = savedPlayerHead;

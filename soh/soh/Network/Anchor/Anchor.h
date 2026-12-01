@@ -31,6 +31,7 @@ typedef struct {
     uint32_t seed;
     bool isSaveLoaded;
     bool isGameComplete;
+    bool isWorldHost; // co-op: this device runs the room (its save is the world the others enter)
     s16 sceneNum;
     s8 curRoomNum;
     s32 entranceIndex;
@@ -98,6 +99,8 @@ class Anchor : public Network {
     void HandlePacket_PlayerBottle(nlohmann::json payload);
     void HandlePacket_ActorDamage(nlohmann::json payload);
     void HandlePacket_ActorDefeated(nlohmann::json payload);
+    void HandlePacket_SceneryBreak(nlohmann::json payload);
+    void HandlePacket_BombSpawn(nlohmann::json payload);
     void HandlePacket_AllClientState(nlohmann::json payload);
     void HandlePacket_ConsumeAdultTradeItem(nlohmann::json payload);
     void HandlePacket_DamagePlayer(nlohmann::json payload);
@@ -132,6 +135,8 @@ class Anchor : public Network {
     // Packet types //
     inline static const std::string ACTOR_DAMAGE = "ACTOR_DAMAGE";       // co-op: a hit on an enemy / boss
     inline static const std::string ACTOR_DEFEATED = "ACTOR_DEFEATED";   // co-op: an enemy / boss was defeated
+    inline static const std::string SCENERY_BREAK = "SCENERY_BREAK";     // co-op: grass / pot / rock / crate broken
+    inline static const std::string BOMB_SPAWN = "BOMB_SPAWN";           // co-op: a bomb / bombchu was thrown or placed
     inline static const std::string ACTOR_STATE = "ACTOR_STATE";         // co-op: where the owner's enemies are
     inline static const std::string PLAYER_HEALTH = "PLAYER_HEALTH";     // co-op: a change of Link's health (shared health)
     inline static const std::string PLAYER_BOTTLE = "PLAYER_BOTTLE";     // co-op: a bottle's contents changed (shared bottles)
@@ -172,6 +177,8 @@ class Anchor : public Network {
     void ProcessIncomingPacketQueue();
     void SendJsonToRemote(nlohmann::json packet);
     bool IsSaveLoaded();
+    bool IsWorldHost();       // co-op: this device hosts the room (its world is the team's world)
+    bool IsWorldGuest();      // co-op: another device hosts the room and is online: we adopt its world
     bool CanTeleportTo(uint32_t clientId);
     uint32_t GetDummyPlayerClientId(const Actor* actor);
 
@@ -180,6 +187,9 @@ class Anchor : public Network {
     void SendPacket_ActorState(int32_t scene, int32_t room, const std::vector<CoopCore::StateEntry>& entries);
     void SendPacket_ActorDamage(const CoopCore::HitEvent& hit);
     void SendPacket_ActorDefeated(const CoopCore::KillEvent& kill);
+    void SendPacket_SceneryBreak(int32_t scene, int32_t room, int32_t actorId, int32_t x, int32_t y, int32_t z);
+    void SendPacket_BombSpawn(int32_t scene, int32_t actorId, int32_t x, int32_t y, int32_t z, int32_t rotY,
+                              int32_t speedX100, int32_t velYX100, int32_t timer);
     void SendPacket_ClearTeamState(std::string teamId);
     void SendPacket_DamagePlayer(u32 clientId, u8 damageEffect, u8 damage);
     void SendPacket_EntranceDiscovered(u16 entranceIndex);

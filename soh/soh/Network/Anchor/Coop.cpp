@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <cmath>
+#include <cstdlib>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
@@ -32,7 +34,9 @@ extern "C" {
 #include "functions.h"
 #include "soh/cvar_prefixes.h"
 #include "textures/parameter_static/parameter_static.h"
+#include "src/overlays/actors/ovl_En_Bom/z_en_bom.h"
 extern PlayState* gPlayState;
+extern Actor* gCoopUpdatingActor; // defined in z_actor.c: the actor whose own update is running
 }
 
 // The drawing code lives OUTSIDE every namespace on purpose: OPEN_DISPS / CLOSE_DISPS declare
@@ -526,6 +530,10 @@ bool SameInstance(int32_t otherLinkAge) {
     return otherLinkAge == gSaveContext.linkAge;
 }
 
+namespace {
+void ResetWorldState(); // scenery and bombs, further down
+}
+
 void Reset() {
     std::lock_guard<std::recursive_mutex> lock(sMutex);
     sPuppets.clear();
@@ -546,6 +554,7 @@ void Reset() {
     sBottleGrants.Reset();
     sBottleSnapValid = false;
     sFlagSnapValid = false;
+    ResetWorldState();
 }
 
 const Stats& GetStats() {
@@ -1050,6 +1059,9 @@ void TickDeathWatch() {
 }
 
 void TickHeartsButton(); // partner hearts, further down
+namespace {
+void TickWorld(); // scenery and bombs, further down
+}
 
 void OnFrame() {
     if (Anchor::Instance == nullptr || gPlayState == nullptr) {
@@ -1066,6 +1078,7 @@ void OnFrame() {
     TickQuestFlags();
     TickHealing();
     TickHeartsButton();
+    TickWorld();
 }
 
 // An item was handed to our Link (Item_Give). `fromPartner` = it is the replay of a GIVE_ITEM packet.
@@ -1347,6 +1360,441 @@ void HandleRemoteDefeated(const nlohmann::json& payload) {
     }
 }
 
+// MARK: - World: scenery (grass, pots, rocks, crates...) and bombs
+//
+// Scenery is not an enemy: nothing in the game reports "this pot was broken". Two pieces make it work:
+//  * the engine tells us which actor is running its own update (gCoopUpdatingActor), so an Actor_Kill that happens inside
+//    the actor's own update is a break, while one made by a spawner (grass clusters despawn when you walk away) or by the
+//    room unloading is not;
+//  * a partner's break is replayed on our copy by injecting an explosive hit into its collider (it breaks with its own
+//    sound, fragments and drops); if that does not break it, the copy is simply removed.
+// Bombs and bombchus thrown / placed by a player are spawned on the partner's device with the same fuse left, so the
+// explosion and everything it breaks (walls, enemies, scenery, switches) happens on both screens.
+
+namespace {
+
+struct SceneryKey {
+    int32_t scene = -1;
+    int32_t actorId = -1;
+    int32_t x = 0, y = 0, z = 0; // home position of the actor, rounded (identical on every device for the same actor)
+};
+
+struct DeadScenery {
+    SceneryKey key;
+    int64_t sinceMs = 0;
+};
+
+struct PendingScenery {
+    SceneryKey key;
+    int frames = 0;
+};
+
+struct GhostRequest {
+    int32_t actorId = 0;
+    float x = 0, y = 0, z = 0;
+    int16_t rotY = 0;
+    float speed = 0, velY = 0;
+    int16_t timer = 0;
+};
+
+struct TrackedBomb {
+    bool heldByUs = false;
+    bool announced = false;
+};
+
+constexpr int64_t kSceneryMemoryMs = 45000; // a partner's break is remembered this long for copies not loaded yet
+constexpr size_t kMaxSceneryMemory = 1024;
+constexpr size_t kMaxGhostRequests = 8;
+constexpr int kSceneryTolerance = 3;          // units: positions of the same actor on two devices may differ by rounding
+constexpr int kSceneryInjectFrames = 20;      // frames spent trying to break the copy through its collider
+constexpr float kSceneryFarDistance = 650.0f; // beyond this its collider is not registered: just remove it
+
+std::vector<DeadScenery> sSceneryDead;
+std::vector<PendingScenery> sSceneryPending;
+std::vector<GhostRequest> sGhostRequests;
+std::set<Actor*> sGhostBombs; // bombs we spawned for a partner: never announced back
+std::map<Actor*, TrackedBomb> sBombs;
+std::set<Actor*> sKusaIntact; // grass seen not cut at the last check (to notice the cut stump)
+
+void ResetWorldState() {
+    sSceneryDead.clear();
+    sSceneryPending.clear();
+    sGhostRequests.clear();
+    sGhostBombs.clear();
+    sBombs.clear();
+    sKusaIntact.clear();
+}
+
+bool WorldShareEnabled() {
+    return CVarGetInteger(CVAR_REMOTE_ANCHOR("Coop.ShareWorld"), 1) != 0;
+}
+
+bool WorldSyncActive() {
+    Anchor* anchor = Anchor::Instance;
+    return anchor != nullptr && anchor->isConnected && WorldShareEnabled() && gPlayState != nullptr &&
+           anchor->IsSaveLoaded();
+}
+
+bool IsSceneryId(int32_t id) {
+    switch (id) {
+        case ACTOR_EN_KUSA:
+        case ACTOR_OBJ_TSUBO:
+        case ACTOR_EN_ISHI:
+        case ACTOR_OBJ_KIBAKO:
+        case ACTOR_OBJ_KIBAKO2:
+        case ACTOR_OBJ_COMB:
+        case ACTOR_EN_BOMBF:
+            return true;
+        default:
+            return false;
+    }
+}
+
+SceneryKey SceneryKeyOf(const Actor* actor) {
+    SceneryKey key;
+    key.scene = gPlayState->sceneNum;
+    key.actorId = actor->id;
+    key.x = static_cast<int32_t>(std::lround(actor->home.pos.x));
+    key.y = static_cast<int32_t>(std::lround(actor->home.pos.y));
+    key.z = static_cast<int32_t>(std::lround(actor->home.pos.z));
+    return key;
+}
+
+bool SceneryMatches(const SceneryKey& a, const SceneryKey& b) {
+    return a.scene == b.scene && a.actorId == b.actorId && std::abs(a.x - b.x) <= kSceneryTolerance &&
+           std::abs(a.y - b.y) <= kSceneryTolerance && std::abs(a.z - b.z) <= kSceneryTolerance;
+}
+
+void ExpireSceneryMemory() {
+    const int64_t now = NowMs();
+    sSceneryDead.erase(std::remove_if(sSceneryDead.begin(), sSceneryDead.end(),
+                                      [now](const DeadScenery& d) { return now - d.sinceMs > kSceneryMemoryMs; }),
+                       sSceneryDead.end());
+}
+
+bool SceneryIsDead(const SceneryKey& key) {
+    for (const DeadScenery& d : sSceneryDead) {
+        if (SceneryMatches(d.key, key)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void SceneryMarkDead(const SceneryKey& key) {
+    if (sSceneryDead.size() >= kMaxSceneryMemory) {
+        sSceneryDead.erase(sSceneryDead.begin());
+    }
+    sSceneryDead.push_back({ key, NowMs() });
+}
+
+Actor* FindSceneryActor(const SceneryKey& key) {
+    if (gPlayState == nullptr || gPlayState->sceneNum != key.scene) {
+        return nullptr;
+    }
+    for (size_t category = 0; category < ARRAY_COUNT(gPlayState->actorCtx.actorLists); category++) {
+        for (Actor* actor = gPlayState->actorCtx.actorLists[category].head; actor != nullptr; actor = actor->next) {
+            if (actor->update == nullptr || actor->id != key.actorId) {
+                continue;
+            }
+            if (SceneryMatches(SceneryKeyOf(actor), key)) {
+                return actor;
+            }
+        }
+    }
+    return nullptr;
+}
+
+void AnnounceScenery(const Actor* actor) {
+    SceneryKey key = SceneryKeyOf(actor);
+    if (SceneryIsDead(key)) {
+        return; // a partner's break being replayed here (or already announced)
+    }
+    Anchor::Instance->SendPacket_SceneryBreak(key.scene, gPlayState->roomCtx.curRoom.num, key.actorId, key.x, key.y,
+                                              key.z);
+    sStats.sceneryOut++;
+    CoopLog("sent scenery break actor=0x%X at (%d,%d,%d)", key.actorId, key.x, key.y, key.z);
+}
+
+// Grass bushes that are cut leave a stump (the actor stays): its "destroyed" flag is the only sign. Only a flag that
+// appears on an actor we saw intact counts (grass spawners create some of them already cut).
+void TickGrassStumps() {
+    if ((gPlayState->gameplayFrames & 1) != 0) {
+        return;
+    }
+    std::set<Actor*> intact;
+    for (Actor* actor = gPlayState->actorCtx.actorLists[ACTORCAT_PROP].head; actor != nullptr; actor = actor->next) {
+        if (actor->id != ACTOR_EN_KUSA || actor->update == nullptr) {
+            continue;
+        }
+        if (!(actor->flags & ACTOR_FLAG_GRASS_DESTROYED)) {
+            intact.insert(actor);
+        } else if (sKusaIntact.count(actor) != 0 && actor->init == nullptr) {
+            AnnounceScenery(actor);
+        }
+    }
+    sKusaIntact.swap(intact);
+}
+
+void SendBomb(const Actor* bomb, int32_t timer) {
+    Anchor::Instance->SendPacket_BombSpawn(
+        gPlayState->sceneNum, bomb->id, static_cast<int32_t>(bomb->world.pos.x),
+        static_cast<int32_t>(bomb->world.pos.y), static_cast<int32_t>(bomb->world.pos.z), bomb->world.rot.y,
+        static_cast<int32_t>(bomb->speedXZ * 100.0f), static_cast<int32_t>(bomb->velocity.y * 100.0f), timer);
+    sStats.bombsOut++;
+    CoopLog("sent %s at (%d,%d,%d) fuse=%d", bomb->id == ACTOR_EN_BOM ? "bomb" : "bombchu",
+            static_cast<int>(bomb->world.pos.x), static_cast<int>(bomb->world.pos.y),
+            static_cast<int>(bomb->world.pos.z), static_cast<int>(timer));
+}
+
+// Bombs our Link throws or places, and bombchus he launches. A bomb is announced the moment it leaves his hands.
+void TickBombs() {
+    Player* player = GET_PLAYER(gPlayState);
+    std::map<Actor*, TrackedBomb> next;
+    std::set<Actor*> ghostsSeen;
+    const bool inBowlingAlley = gPlayState->sceneNum == SCENE_BOMBCHU_BOWLING_ALLEY;
+
+    for (Actor* actor = gPlayState->actorCtx.actorLists[ACTORCAT_EXPLOSIVE].head; actor != nullptr;
+         actor = actor->next) {
+        if (actor->update == nullptr) {
+            continue;
+        }
+        if (sGhostBombs.count(actor) != 0) {
+            ghostsSeen.insert(actor);
+            continue;
+        }
+
+        if (actor->id == ACTOR_EN_BOM && actor->params == BOMB_BODY) {
+            TrackedBomb tracked;
+            auto it = sBombs.find(actor);
+            if (it != sBombs.end()) {
+                tracked = it->second;
+            }
+            const bool held = player != nullptr && actor->parent == &player->actor;
+            if (held) {
+                tracked.heldByUs = true;
+            } else if (tracked.heldByUs && !tracked.announced) {
+                tracked.announced = true;
+                const int32_t timer = reinterpret_cast<EnBom*>(actor)->timer;
+                if (timer >= 8) { // about to blow up: the partner would only see a flash
+                    SendBomb(actor, timer);
+                }
+            }
+            next[actor] = tracked;
+        } else if (actor->id == ACTOR_EN_BOM_CHU) {
+            TrackedBomb tracked;
+            auto it = sBombs.find(actor);
+            if (it != sBombs.end()) {
+                tracked = it->second;
+            } else if (!inBowlingAlley && player != nullptr && actor->init == nullptr &&
+                       Math_Vec3f_DistXZ(&actor->world.pos, &player->actor.world.pos) < 120.0f) {
+                // first time we see it, next to our Link: he just launched it
+                SendBomb(actor, 0);
+            }
+            tracked.announced = true;
+            next[actor] = tracked;
+        }
+    }
+
+    sBombs.swap(next);
+    sGhostBombs.swap(ghostsSeen);
+}
+
+void TickWorld() {
+    if (!WorldSyncActive()) {
+        sSceneryPending.clear();
+        sGhostRequests.clear();
+        sGhostBombs.clear();
+        sBombs.clear();
+        sKusaIntact.clear();
+        return;
+    }
+    ExpireSceneryMemory();
+    TickGrassStumps();
+    TickBombs();
+}
+
+// Called in stage 0 of the collision pass: actors have just been updated, none is being iterated.
+void ProcessWorldStage0() {
+    if (!WorldSyncActive()) {
+        return;
+    }
+
+    for (const GhostRequest& req : sGhostRequests) {
+        Actor* spawned =
+            Actor_Spawn(&gPlayState->actorCtx, gPlayState, req.actorId, req.x, req.y, req.z, 0, req.rotY, 0, 0);
+        if (spawned == nullptr) {
+            continue;
+        }
+        sGhostBombs.insert(spawned);
+        spawned->speedXZ = req.speed;
+        spawned->velocity.y = req.velY;
+        spawned->world.rot.y = req.rotY;
+        spawned->shape.rot.y = req.rotY;
+        if (req.actorId == ACTOR_EN_BOM) {
+            reinterpret_cast<EnBom*>(spawned)->timer = req.timer;
+        }
+        sStats.bombsIn++;
+    }
+    sGhostRequests.clear();
+
+    for (size_t i = 0; i < sSceneryPending.size();) {
+        PendingScenery& pending = sSceneryPending[i];
+        Actor* actor = FindSceneryActor(pending.key);
+        if (actor == nullptr) {
+            sSceneryPending.erase(sSceneryPending.begin() + i); // it broke by itself (or is gone)
+            continue;
+        }
+        if (actor->xzDistToPlayer > kSceneryFarDistance || pending.frames >= kSceneryInjectFrames + 5) {
+            Actor_Kill(actor); // out of sight (collider not registered) or it does not break by hits: just remove it
+            sStats.sceneryBroken++;
+            sSceneryPending.erase(sSceneryPending.begin() + i);
+            continue;
+        }
+        if (pending.frames < kSceneryInjectFrames && (pending.frames % 2) == 0) {
+            HitEvent hit;
+            hit.col = 0;
+            hit.elem = 0;
+            hit.dmgFlags = static_cast<uint32_t>(DMG_EXPLOSIVE);
+            hit.effect = 0;
+            hit.damage = 1;
+            if (InjectHit(actor, hit, false) == HitResult::Applied && pending.frames == 0) {
+                sStats.sceneryBroken++;
+            }
+        }
+        pending.frames++;
+        i++;
+    }
+}
+
+} // namespace
+
+void OnWorldActorKilled(void* actorPtr) {
+    if (!WorldSyncActive()) {
+        return;
+    }
+    Actor* actor = static_cast<Actor*>(actorPtr);
+    if (actor == nullptr || !IsSceneryId(actor->id)) {
+        return;
+    }
+    // Only a break counts: the actor killed itself (its own update). A spawner removing its grass, the room unloading
+    // or the actor failing to initialise are not breaks.
+    if (actor != gCoopUpdatingActor || actor->init != nullptr) {
+        return;
+    }
+    if (gPlayState->transitionTrigger != TRANS_TRIGGER_OFF) {
+        return; // leaving the scene
+    }
+    std::lock_guard<std::recursive_mutex> lock(sMutex);
+    AnnounceScenery(actor);
+}
+
+void OnWorldActorSpawned(void* actorPtr) {
+    if (!WorldSyncActive()) {
+        return;
+    }
+    Actor* actor = static_cast<Actor*>(actorPtr);
+    if (actor == nullptr || !IsSceneryId(actor->id) || sSceneryDead.empty()) {
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lock(sMutex);
+    if (SceneryIsDead(SceneryKeyOf(actor))) {
+        Actor_Kill(actor); // the partner broke this one a moment ago, while it was not loaded here
+        sStats.sceneryRemoved++;
+    }
+}
+
+void OnWorldSceneInit() {
+    std::lock_guard<std::recursive_mutex> lock(sMutex);
+    sSceneryPending.clear();
+    sGhostRequests.clear();
+    sGhostBombs.clear();
+    sBombs.clear();
+    sKusaIntact.clear();
+}
+
+void HandleRemoteScenery(const nlohmann::json& payload) {
+    int64_t scene, actorId, x, y, z;
+    if (!payload.is_object() || !Json::GetInt(payload, "scene", 0, 0x7FFF, scene) ||
+        !Json::GetInt(payload, "actorId", 0, 0x7FFF, actorId) || !Json::GetInt(payload, "x", -32768, 32767, x) ||
+        !Json::GetInt(payload, "y", -32768, 32767, y) || !Json::GetInt(payload, "z", -32768, 32767, z) ||
+        !IsSceneryId(static_cast<int32_t>(actorId))) {
+        sStats.badPackets++;
+        SPDLOG_WARN("[Coop] malformed SCENERY_BREAK packet ignored");
+        return;
+    }
+
+    sStats.sceneryIn++;
+    if (!FromSameInstance(payload)) {
+        sStats.otherAgeIgnored++;
+        return;
+    }
+    if (!WorldSyncActive()) {
+        return;
+    }
+
+    std::lock_guard<std::recursive_mutex> lock(sMutex);
+    SceneryKey key;
+    key.scene = static_cast<int32_t>(scene);
+    key.actorId = static_cast<int32_t>(actorId);
+    key.x = static_cast<int32_t>(x);
+    key.y = static_cast<int32_t>(y);
+    key.z = static_cast<int32_t>(z);
+    if (SceneryIsDead(key)) {
+        return;
+    }
+    SceneryMarkDead(key);
+    if (key.scene == gPlayState->sceneNum && FindSceneryActor(key) != nullptr) {
+        if (sSceneryPending.size() < 256) {
+            sSceneryPending.push_back({ key, 0 });
+        }
+        CoopLog("recv scenery break actor=0x%X at (%d,%d,%d) -> breaking the local copy", key.actorId, key.x, key.y,
+                key.z);
+    } else {
+        CoopLog("recv scenery break actor=0x%X at (%d,%d,%d) (not loaded here, remembered)", key.actorId, key.x,
+                key.y, key.z);
+    }
+}
+
+void HandleRemoteBomb(const nlohmann::json& payload) {
+    int64_t scene, actorId, x, y, z, rotY, speed, velY, timer;
+    if (!payload.is_object() || !Json::GetInt(payload, "scene", 0, 0x7FFF, scene) ||
+        !Json::GetInt(payload, "actorId", 0, 0x7FFF, actorId) || !Json::GetInt(payload, "x", -32768, 32767, x) ||
+        !Json::GetInt(payload, "y", -32768, 32767, y) || !Json::GetInt(payload, "z", -32768, 32767, z) ||
+        !Json::GetInt(payload, "rotY", -32768, 32767, rotY) ||
+        !Json::GetInt(payload, "speed", -100000, 100000, speed) ||
+        !Json::GetInt(payload, "velY", -100000, 100000, velY) || !Json::GetInt(payload, "timer", 0, 400, timer) ||
+        (actorId != ACTOR_EN_BOM && actorId != ACTOR_EN_BOM_CHU)) {
+        sStats.badPackets++;
+        SPDLOG_WARN("[Coop] malformed BOMB_SPAWN packet ignored");
+        return;
+    }
+    if (!FromSameInstance(payload)) {
+        sStats.otherAgeIgnored++;
+        return;
+    }
+    if (!WorldSyncActive() || scene != gPlayState->sceneNum) {
+        return;
+    }
+
+    std::lock_guard<std::recursive_mutex> lock(sMutex);
+    if (sGhostRequests.size() >= kMaxGhostRequests) {
+        return;
+    }
+    GhostRequest req;
+    req.actorId = static_cast<int32_t>(actorId);
+    req.x = static_cast<float>(x);
+    req.y = static_cast<float>(y);
+    req.z = static_cast<float>(z);
+    req.rotY = static_cast<int16_t>(rotY);
+    req.speed = static_cast<float>(speed) / 100.0f;
+    req.velY = static_cast<float>(velY) / 100.0f;
+    req.timer = static_cast<int16_t>(std::max<int64_t>(6, timer - 3)); // a few frames went by on the way
+    sGhostRequests.push_back(req);
+    CoopLog("recv %s at (%d,%d,%d) fuse=%d -> spawning it here", actorId == ACTOR_EN_BOM ? "bomb" : "bombchu",
+            static_cast<int>(x), static_cast<int>(y), static_cast<int>(z), static_cast<int>(timer));
+}
+
 // MARK: - Frame processing
 
 // Stage 0: before CollisionCheck_Damage. Replays pending remote hits / defeats into the enemies' colliders.
@@ -1382,6 +1830,7 @@ void OnCollisionStage(int32_t stage) {
         sKills.clear();
         sPuppetRoom = false;
         sWasOwner = false;
+        ProcessWorldStage0();
         return;
     }
 
@@ -1445,6 +1894,8 @@ void OnCollisionStage(int32_t stage) {
     });
     sStats.hitsApplied += hitStats.applied;
     sStats.hitsExpired += hitStats.expired;
+
+    ProcessWorldStage0(); // scenery breaks and bombs of the partners (share the fake-hit slots used above)
 }
 
 // Called right after a room's actors were spawned (the setup actor indices are valid by now).
@@ -1756,6 +2207,9 @@ void Anchor::RegisterCoopHooks() {
     COND_HOOK(OnBossDefeat, isConnected, [](void* actor) { Coop::OnLocalDefeat(actor); });
     COND_HOOK(OnSceneSpawnActors, isConnected, []() { Coop::OnSceneSpawnActors(); });
     COND_HOOK(OnActorUpdate, isConnected, [](void* actor) { Coop::OnActorUpdated(actor); });
+    COND_HOOK(OnActorKill, isConnected, [](void* actor) { Coop::OnWorldActorKilled(actor); });
+    COND_HOOK(OnActorSpawn, isConnected, [](void* actor) { Coop::OnWorldActorSpawned(actor); });
+    COND_HOOK(OnSceneInit, isConnected, [](int16_t) { Coop::OnWorldSceneInit(); });
     COND_HOOK(OnPlayerHealthChange, isConnected, [](int16_t amount) { Coop::OnLocalHealthChange(amount); });
     COND_HOOK(OnGameFrameUpdate, isConnected, []() { Coop::OnFrame(); });
     COND_HOOK(OnPlayDrawEnd, isConnected, []() { Coop::DrawPartnerHearts(); });

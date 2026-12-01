@@ -111,6 +111,12 @@ struct Stats {
     uint32_t statesReceived = 0;  // ACTOR_STATE packets received
     uint32_t puppetFrames = 0;    // enemy updates that followed the owner's position
     uint32_t ownerRooms = 0;      // times this device became the owner of a room's enemies
+    uint32_t sceneryOut = 0;      // grass / pots / rocks / crates broken here and announced
+    uint32_t sceneryIn = 0;       // the same, reported by a partner
+    uint32_t sceneryBroken = 0;   // partner's breaks applied to our copy (hit injected or removed)
+    uint32_t sceneryRemoved = 0;  // copies removed on spawn because the partner had already broken them
+    uint32_t bombsOut = 0;        // bombs / bombchus thrown or placed here and announced
+    uint32_t bombsIn = 0;         // partner's bombs / bombchus spawned here
     uint32_t badPackets = 0;
 };
 

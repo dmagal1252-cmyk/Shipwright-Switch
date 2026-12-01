@@ -444,7 +444,7 @@ endif()
 ################################################################################
 # soh-anchor cross-play: default to a fixed version string shared with the Android fork
 # (RaynnCH-based). Pass -DANCHOR_CLIENT_VERSION= (empty) to restore the upstream-tag lookup below.
-set(ANCHOR_CLIENT_VERSION "soh-anchor-coop-2" CACHE STRING "Anchor client version string used for cross-play")
+set(ANCHOR_CLIENT_VERSION "soh-anchor-coop-3" CACHE STRING "Anchor client version string used for cross-play")
 if(CMAKE_SYSTEM_NAME MATCHES "NintendoSwitch")
     if(NOT ANCHOR_CLIENT_VERSION)
     # Get upstream commit hash for release

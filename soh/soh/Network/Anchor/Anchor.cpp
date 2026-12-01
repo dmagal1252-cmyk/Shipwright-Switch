@@ -2,6 +2,7 @@
 
 #include "Anchor.h"
 #include "Coop.h"
+#include "AnchorServer.h"
 #include "soh/Enhancements/nametag.h"
 #include "soh/ObjectExtension/ObjectExtension.h"
 
@@ -137,6 +138,10 @@ void Anchor::ProcessIncomingPacketQueue() {
                 HandlePacket_ActorDamage(payload);
             else if (packetType == ACTOR_DEFEATED)
                 HandlePacket_ActorDefeated(payload);
+            else if (packetType == SCENERY_BREAK)
+                HandlePacket_SceneryBreak(payload);
+            else if (packetType == BOMB_SPAWN)
+                HandlePacket_BombSpawn(payload);
             else if (packetType == ACTOR_STATE)
                 HandlePacket_ActorState(payload);
             else if (packetType == PLAYER_HEALTH)
@@ -240,6 +245,24 @@ void Anchor::RefreshClientActors() {
         client.player = (Player*)dummy;
     }
     spawningDummyPlayerForClientId = 0;
+}
+
+bool Anchor::IsWorldHost() {
+    return AnchorServer::Get().IsRunning();
+}
+
+// Another device hosts this room and is online. The host's save is then the world of the team (walls already broken,
+// chests opened, switches pulled...): guests adopt it when they load, and never push theirs over it.
+bool Anchor::IsWorldGuest() {
+    if (IsWorldHost()) {
+        return false;
+    }
+    for (auto& [id, client] : clients) {
+        if (!client.self && client.online && client.isWorldHost) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool Anchor::IsSaveLoaded() {
