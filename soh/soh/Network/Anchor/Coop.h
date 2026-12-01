@@ -49,6 +49,7 @@ void OnWorldActorKilled(void* actor);  // Actor_Kill: scenery (grass, pots, rock
 void OnWorldActorSpawned(void* actor); // an actor was spawned: scenery that the team already broke does not come back
 void OnWorldShouldActorUpdate(void* actor, bool* should); // mechanisms: keep in phase with the owner's
 bool ShareWaterEnabled();            // the water level of the Water Temple is shared (needs the shared world)
+void NoteRemoteCause(const char* what); // the probe: something a partner did has just arrived
 bool PlayerBusyForWorldEvent();      // our Link is talking / in a cutscene / dead / locked on an enemy
 // Guest save protection: while the world of the host is adopted, the save file on disk is not written (the host's world is
 // only in memory); closing the game gives the player's own save back. CommitGuestWorld() keeps the adopted world once.

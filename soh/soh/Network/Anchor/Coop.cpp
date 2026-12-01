@@ -43,6 +43,14 @@ extern "C" {
 void Player_DetachHeldActor(PlayState* play, Player* player);
 #include "src/overlays/actors/ovl_Obj_Oshihiki/z_obj_oshihiki.h"
 #include "src/overlays/actors/ovl_Obj_Syokudai/z_obj_syokudai.h"
+#include "src/overlays/actors/ovl_Bg_Ydan_Sp/z_bg_ydan_sp.h"
+// The web's own phases (defined, not static, in z_bg_ydan_sp.c): replayed here for the partner's web
+void BgYdanSp_FloorWebIdle(BgYdanSp* web, PlayState* play);
+void BgYdanSp_FloorWebBreaking(BgYdanSp* web, PlayState* play);
+void BgYdanSp_BurnFloorWeb(BgYdanSp* web, PlayState* play);
+void BgYdanSp_BurnWallWeb(BgYdanSp* web, PlayState* play);
+void BgYdanSp_WallWebIdle(BgYdanSp* web, PlayState* play);
+void BgYdanSp_BurnWeb(BgYdanSp* web, PlayState* play);
 extern PlayState* gPlayState;
 extern Actor* gCoopUpdatingActor; // defined in z_actor.c: the actor whose own update is running
 }
@@ -1156,6 +1164,7 @@ void TickHeartsButton(); // partner hearts, further down
 namespace {
 void TickWorld(); // scenery and bombs, further down
 void TickHostWorld();
+void TickProbe();
 }
 
 void OnFrame() {
@@ -1175,6 +1184,7 @@ void OnFrame() {
     TickHeartsButton();
     TickHostWorld();
     TickWorld();
+    TickProbe();
 }
 
 // An item was handed to our Link (Item_Give). `fromPartner` = it is the replay of a GIVE_ITEM packet.
@@ -1535,6 +1545,16 @@ struct TrackedTorch {
     int64_t appliedSeq = 0;
 };
 
+// Spider webs (Deku Tree): kind 2 = the floor web began to stretch (somebody jumped on it from high), kind 3 = a web began
+// to burn (a, b, c = where the fire started)
+struct TrackedWeb {
+    int32_t index = -1;
+    int32_t ix = 0, iy = 0, iz = 0;
+    int state = 0; // 0 = idle, 1 = stretching until it tears, 2 = burning
+    int64_t appliedStretch = 0;
+    int64_t appliedBurn = 0;
+};
+
 constexpr int64_t kSceneryMemoryMs = 45000; // a partner's break is remembered this long for copies not loaded yet
 constexpr size_t kMaxSceneryMemory = 1024;
 constexpr int64_t kObjectMemoryMs = 600000; // a partner's push / torch news is kept 10 minutes
@@ -1553,6 +1573,7 @@ ObjectNewsStore sObjectNews(kObjectMemoryMs, kMaxObjectNews);
 int sMotionPackets = 0;
 std::map<Actor*, TrackedBlock> sBlocks;
 std::map<Actor*, TrackedTorch> sTorches;
+std::map<Actor*, TrackedWeb> sWebs;
 std::map<Actor*, MotionTrack> sMotion;
 std::map<std::array<int32_t, 5>, MotionNews> sMotionNews; // (actor id, index, spawn x, y, z) -> where the owner has it
 int sMotionTick = 0;
@@ -1606,6 +1627,7 @@ void ResetWorldState() {
     sObjectNews.Clear();
     sBlocks.clear();
     sTorches.clear();
+    sWebs.clear();
     sMotion.clear();
     sMotionNews.clear();
 }
@@ -1998,6 +2020,104 @@ void TickTorches() {
     sTorches.swap(next);
 }
 
+int WebState(const BgYdanSp* web) {
+    if (web->actionFunc == BgYdanSp_FloorWebBreaking) {
+        return 1;
+    }
+    if (web->actionFunc == BgYdanSp_BurnFloorWeb || web->actionFunc == BgYdanSp_BurnWallWeb) {
+        return 2;
+    }
+    return 0;
+}
+
+// Spider webs: the game's own animation is replayed, not just its result. When a partner's floor web starts to stretch
+// (somebody jumped on it from high) ours enters the same phase with the same numbers (stretches for 40 updates, tears,
+// raises the same flag and plays the same chimes); when one starts to burn, ours burns from the same spot. Without this
+// the flag alone makes our web burn away (the shortcut of the Anchor hook), which is not what the original shows.
+void TickWebs() {
+    std::map<Actor*, TrackedWeb> next;
+    for (Actor* actor = gPlayState->actorCtx.actorLists[ACTORCAT_BG].head; actor != nullptr; actor = actor->next) {
+        if (actor->id != ACTOR_BG_YDAN_SP || actor->update == nullptr || actor->init != nullptr) {
+            continue;
+        }
+        BgYdanSp* web = reinterpret_cast<BgYdanSp*>(actor);
+
+        TrackedWeb tracked;
+        auto it = sWebs.find(actor);
+        if (it != sWebs.end()) {
+            tracked = it->second;
+        } else {
+            tracked.index = GetActorListIndex(actor);
+            tracked.ix = static_cast<int32_t>(std::lround(actor->home.pos.x));
+            tracked.iy = static_cast<int32_t>(std::lround(actor->home.pos.y));
+            tracked.iz = static_cast<int32_t>(std::lround(actor->home.pos.z));
+            tracked.state = WebState(web); // as it is born (a web that is already going: nothing to announce)
+        }
+
+        const int state = WebState(web);
+        if (state == 0) {
+            const ObjectNews* stretch = LatestNews(2, tracked.ix, tracked.iy, tracked.iz, tracked.index);
+            if (stretch != nullptr && stretch->seq > tracked.appliedStretch) {
+                tracked.appliedStretch = stretch->seq;
+                if (web->actionFunc == BgYdanSp_FloorWebIdle) {
+                    // exactly the numbers of the jump (BgYdanSp_FloorWebIdle)
+                    web->unk_16C = 200.0f;
+                    web->dyna.actor.room = -1;
+                    web->dyna.actor.flags |= ACTOR_FLAG_UPDATE_CULLING_DISABLED;
+                    web->timer = 40;
+                    Audio_PlayActorSound2(&web->dyna.actor, NA_SE_EV_WEB_BROKEN);
+                    web->actionFunc = BgYdanSp_FloorWebBreaking;
+                    tracked.state = 1; // our own copy of it: nothing to announce
+                    CoopLog("web (%d,%d,%d) stretching like the partner's", tracked.ix, tracked.iy, tracked.iz);
+                }
+            }
+            const ObjectNews* burn = LatestNews(3, tracked.ix, tracked.iy, tracked.iz, tracked.index);
+            if (burn != nullptr && burn->seq > tracked.appliedBurn) {
+                tracked.appliedBurn = burn->seq;
+                if (web->actionFunc == BgYdanSp_FloorWebIdle || web->actionFunc == BgYdanSp_WallWebIdle) {
+                    web->dyna.actor.home.pos.x = static_cast<float>(burn->a);
+                    web->dyna.actor.home.pos.y = static_cast<float>(burn->b);
+                    web->dyna.actor.home.pos.z = static_cast<float>(burn->c);
+                    BgYdanSp_BurnWeb(web, gPlayState);
+                    tracked.state = 2;
+                    CoopLog("web (%d,%d,%d) burning like the partner's", tracked.ix, tracked.iy, tracked.iz);
+                }
+            }
+        } else if (state == 2 && tracked.state == 2 && web->timer >= 26) {
+            // burning because the flag arrived first: take the place where the fire started from the partner's news
+            const ObjectNews* burn = LatestNews(3, tracked.ix, tracked.iy, tracked.iz, tracked.index);
+            if (burn != nullptr && burn->seq > tracked.appliedBurn) {
+                tracked.appliedBurn = burn->seq;
+                web->dyna.actor.home.pos.x = static_cast<float>(burn->a);
+                web->dyna.actor.home.pos.y = static_cast<float>(burn->b);
+                web->dyna.actor.home.pos.z = static_cast<float>(burn->c);
+            }
+        }
+
+        if (state != tracked.state) {
+            // our own Link did it (or the flag made it burn): tell the partners, with the game's own numbers
+            if (state == 1) {
+                Anchor::Instance->SendPacket_WorldObject(2, gPlayState->sceneNum, gPlayState->roomCtx.curRoom.num,
+                                                         actor->id, tracked.index, tracked.ix, tracked.iy, tracked.iz,
+                                                         0, 0, 0);
+                sStats.objectsOut++;
+                CoopLog("sent web (%d,%d,%d) stretching", tracked.ix, tracked.iy, tracked.iz);
+            } else if (state == 2 && tracked.state == 0) {
+                Anchor::Instance->SendPacket_WorldObject(
+                    3, gPlayState->sceneNum, gPlayState->roomCtx.curRoom.num, actor->id, tracked.index, tracked.ix,
+                    tracked.iy, tracked.iz, static_cast<int32_t>(std::lround(actor->home.pos.x)),
+                    static_cast<int32_t>(std::lround(actor->home.pos.y)),
+                    static_cast<int32_t>(std::lround(actor->home.pos.z)));
+                sStats.objectsOut++;
+                CoopLog("sent web (%d,%d,%d) burning", tracked.ix, tracked.iy, tracked.iz);
+            }
+            tracked.state = state;
+        }
+        next[actor] = tracked;
+    }
+    sWebs.swap(next);
+}
+
 // What counts as a mechanism: background (dyna) actors and a few props, except the ones that must stay local on
 // purpose (water level, the Forest Temple elevator) and doors (opened by whoever walks through).
 bool IsMotionCandidate(const Actor* actor) {
@@ -2273,6 +2393,154 @@ void TickBossPhase() {
     sBossTracks.swap(next);
 }
 
+// MARK: - Animation probe (developer tool, off by default: Coop.Probe)
+// Writes to the co-op log what every piece of scenery does: "moved" (an episode of movement: for how many frames, how far)
+// and "gone" (it disappeared: after how long it moved, how far, and whether a partner's event had just arrived). The same
+// lines on two devices (the one that did the thing and the one that was told) are compared by tools/compare_probe.py:
+// a difference is an animation that was not carried over (a "pop", a shortcut, a missing phase).
+struct ProbeActor {
+    int32_t id = 0, index = -1;
+    int32_t hx = 0, hy = 0, hz = 0;
+    int64_t first = 0;
+    Vec3f last = { 0, 0, 0 }, start = { 0, 0, 0 };
+    Vec3s lastRot = { 0, 0, 0 };
+    bool moving = false;
+    int moveFrames = 0, idle = 0, episodes = 0;
+    float maxDisp = 0;
+    int64_t causeAtStart = -1;
+    bool wasDying = false;
+};
+std::map<Actor*, ProbeActor> sProbeActors;
+std::atomic<int64_t> sLastRemoteFrame{ -100000 };
+std::string sLastRemoteWhat;
+int sProbeScene = -1, sProbeRoom = -1, sProbeLines = 0;
+int64_t sProbeRoomChangeFrame = 0;
+
+bool ProbeEnabled() {
+    return CVarGetInteger(CVAR_REMOTE_ANCHOR("Coop.Probe"), 0) != 0;
+}
+
+bool ProbeCategory(const Actor* actor) {
+    switch (actor->category) {
+        case ACTORCAT_BG:
+        case ACTORCAT_PROP:
+        case ACTORCAT_SWITCH:
+        case ACTORCAT_DOOR:
+        case ACTORCAT_CHEST:
+        case ACTORCAT_ITEMACTION:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// "remote:37" = a partner's event arrived 37 frames before; "local" = nothing came from outside lately
+std::string ProbeCause(int64_t frame, int64_t sinceFrame) {
+    const int64_t ago = sinceFrame - sLastRemoteFrame.load();
+    if (sLastRemoteFrame.load() < 0 || ago < 0 || ago > 150) {
+        return "local";
+    }
+    return "remote:" + std::to_string(ago);
+}
+
+void ProbeLog(const char* what, const ProbeActor& p, int64_t frame, const std::string& cause, float disp, int frames) {
+    if (sProbeLines >= 600) {
+        return; // no flood: a room full of spinning things
+    }
+    sProbeLines++;
+    std::string name = "?";
+    try {
+        if (ActorDB::Instance != nullptr && p.id >= 0 && p.id < ActorDB::Instance->GetEntryCount()) {
+            name = ActorDB::Instance->RetrieveEntry(p.id).name;
+        }
+    } catch (...) {
+    }
+    CoopLog("probe: %s scene=%d id=0x%X idx=%d home=(%d,%d,%d) life=%d moved=%d disp=%d cause=%s (%s)", what,
+            gPlayState->sceneNum, p.id, p.index, p.hx, p.hy, p.hz, static_cast<int>(frame - p.first), frames,
+            static_cast<int>(disp), cause.c_str(), name.c_str());
+}
+
+void TickProbe() {
+    if (!ProbeEnabled() || gPlayState == nullptr) {
+        sProbeActors.clear();
+        return;
+    }
+    const int64_t frame = static_cast<int64_t>(gPlayState->gameplayFrames);
+    if (sProbeScene != gPlayState->sceneNum || sProbeRoom != gPlayState->roomCtx.curRoom.num) {
+        if (sProbeScene != gPlayState->sceneNum) {
+            sProbeLines = 0;
+        }
+        sProbeScene = gPlayState->sceneNum;
+        sProbeRoom = gPlayState->roomCtx.curRoom.num;
+        sProbeRoomChangeFrame = frame;
+        sProbeActors.clear(); // a room change takes its actors away: nothing "disappeared" by itself
+        return;
+    }
+    if (frame - sProbeRoomChangeFrame < 30 || gPlayState->transitionTrigger != TRANS_TRIGGER_OFF) {
+        return;
+    }
+
+    std::map<Actor*, ProbeActor> next;
+    for (int cat = 0; cat < ACTORCAT_MAX; cat++) {
+        for (Actor* actor = gPlayState->actorCtx.actorLists[cat].head; actor != nullptr; actor = actor->next) {
+            if (!ProbeCategory(actor) || actor->init != nullptr) {
+                continue;
+            }
+            const bool dying = actor->update == nullptr;
+            ProbeActor p;
+            auto it = sProbeActors.find(actor);
+            if (it != sProbeActors.end()) {
+                p = it->second;
+            } else {
+                p.id = actor->id;
+                p.index = GetActorListIndex(actor);
+                p.hx = static_cast<int32_t>(std::lround(actor->home.pos.x));
+                p.hy = static_cast<int32_t>(std::lround(actor->home.pos.y));
+                p.hz = static_cast<int32_t>(std::lround(actor->home.pos.z));
+                p.first = frame;
+                p.last = actor->world.pos;
+                p.lastRot = actor->shape.rot;
+            }
+            const float step = Math_Vec3f_DistXYZ(&actor->world.pos, &p.last);
+            const int rotStep = std::abs(actor->shape.rot.x - p.lastRot.x) + std::abs(actor->shape.rot.y - p.lastRot.y) +
+                                std::abs(actor->shape.rot.z - p.lastRot.z);
+            if (step > 0.5f || rotStep > 64) {
+                if (!p.moving) {
+                    p.moving = true;
+                    p.start = p.last;
+                    p.moveFrames = 0;
+                    p.maxDisp = 0;
+                    p.idle = 0;
+                    p.causeAtStart = sLastRemoteFrame.load();
+                }
+                p.moveFrames++;
+                p.idle = 0;
+                p.maxDisp = std::max(p.maxDisp, Math_Vec3f_DistXYZ(&actor->world.pos, &p.start));
+            } else if (p.moving && ++p.idle >= 15) {
+                if (p.moveFrames >= 3 && p.maxDisp >= 3.0f && p.episodes < 3) {
+                    p.episodes++;
+                    ProbeLog("moved", p, frame, ProbeCause(frame, p.causeAtStart + 0), p.maxDisp, p.moveFrames);
+                }
+                p.moving = false;
+            }
+            p.last = actor->world.pos;
+            p.lastRot = actor->shape.rot;
+            if (dying && !p.wasDying) {
+                p.wasDying = true;
+                ProbeLog("gone", p, frame, ProbeCause(frame, frame), p.maxDisp, p.moving ? p.moveFrames : 0);
+            }
+            next[actor] = p;
+        }
+    }
+    // anything that was here and is not any more (removed without going through Actor_Kill this frame)
+    for (const auto& [actor, p] : sProbeActors) {
+        if (next.find(actor) == next.end() && !p.wasDying) {
+            ProbeLog("gone", p, frame, ProbeCause(frame, frame), p.maxDisp, p.moving ? p.moveFrames : 0);
+        }
+    }
+    sProbeActors.swap(next);
+}
+
 void TickWorld() {
     if (!WorldSyncActive()) {
         sSceneryPending.clear();
@@ -2286,6 +2554,7 @@ void TickWorld() {
     sBossTracks.clear();
         sBlocks.clear();
         sTorches.clear();
+    sWebs.clear();
         sMotion.clear();
         sMotionNews.clear();
         return;
@@ -2311,6 +2580,7 @@ void TickWorld() {
     TickBombs();
     TickPushBlocks();
     TickTorches();
+    TickWebs();
     TickMotion();
 }
 
@@ -2527,6 +2797,16 @@ void ProcessWorldStage0() {
 
 } // namespace
 
+// Called when something a partner did arrives (a flag, a break, a block, a torch, a web...): the probe notes it, so that
+// what happens next in the room can be told apart from what our own Link did
+void NoteRemoteCause(const char* what) {
+    if (gPlayState == nullptr || !ProbeEnabled()) {
+        return;
+    }
+    sLastRemoteFrame = static_cast<int64_t>(gPlayState->gameplayFrames);
+    CoopLog("probe: cause %s", what);
+}
+
 void OnWorldActorKilled(void* actorPtr) {
     if (!WorldSyncActive()) {
         return;
@@ -2679,6 +2959,7 @@ void OnWorldSceneInit() {
     sBossTracks.clear();
     sBlocks.clear();
     sTorches.clear();
+    sWebs.clear();
     sMotion.clear();
     sMotionNews.clear();
 }
@@ -2703,6 +2984,7 @@ void HandleRemoteScenery(const nlohmann::json& payload) {
         return;
     }
 
+    NoteRemoteCause("scenery break");
     std::lock_guard<std::recursive_mutex> lock(sMutex);
     SceneryKey key;
     key.scene = static_cast<int32_t>(scene);
@@ -2736,13 +3018,13 @@ void HandleRemoteScenery(const nlohmann::json& payload) {
 
 void HandleRemoteObject(const nlohmann::json& payload) {
     int64_t kind, scene, room, actorId, index, ix, iy, iz, a, b, c;
-    if (!payload.is_object() || !Json::GetInt(payload, "kind", 0, 1, kind) ||
+    if (!payload.is_object() || !Json::GetInt(payload, "kind", 0, 3, kind) ||
         !Json::GetInt(payload, "scene", 0, 0x7FFF, scene) || !Json::GetInt(payload, "room", -1, 127, room) ||
         !Json::GetInt(payload, "index", -1, 0x7FFF, index) || !Json::GetInt(payload, "actorId", 0, 0x7FFF, actorId) ||
         !Json::GetInt(payload, "ix", -32768, 32767, ix) || !Json::GetInt(payload, "iy", -32768, 32767, iy) ||
         !Json::GetInt(payload, "iz", -32768, 32767, iz) || !Json::GetInt(payload, "a", -32768, 32767, a) ||
         !Json::GetInt(payload, "b", -32768, 32767, b) || !Json::GetInt(payload, "c", -32768, 32767, c) ||
-        (kind == 0 && actorId != ACTOR_OBJ_OSHIHIKI) || (kind == 1 && actorId != ACTOR_OBJ_SYOKUDAI)) {
+        (kind == 0 && actorId != ACTOR_OBJ_OSHIHIKI) || (kind == 1 && actorId != ACTOR_OBJ_SYOKUDAI) || (kind >= 2 && actorId != ACTOR_BG_YDAN_SP)) {
         sStats.badPackets++;
         SPDLOG_WARN("[Coop] malformed WORLD_OBJECT packet ignored");
         return;
@@ -2755,6 +3037,7 @@ void HandleRemoteObject(const nlohmann::json& payload) {
         return;
     }
 
+    NoteRemoteCause("object");
     std::lock_guard<std::recursive_mutex> lock(sMutex);
     ObjectNews news;
     news.kind = static_cast<int32_t>(kind);
@@ -2769,8 +3052,9 @@ void HandleRemoteObject(const nlohmann::json& payload) {
     news.c = static_cast<int32_t>(c);
     sObjectNews.Add(news, NowMs());
     sStats.objectsIn++;
-    CoopLog("recv %s (%d,%d,%d) %s", kind == 0 ? "push block" : "torch", news.ix, news.iy, news.iz,
-            kind == 0 ? "stopped at a new place" : "lit");
+    static const char* const kNames[4] = { "push block", "torch", "web", "web" };
+    static const char* const kWhat[4] = { "stopped at a new place", "lit", "stretching", "burning" };
+    CoopLog("recv %s (%d,%d,%d) %s", kNames[kind], news.ix, news.iy, news.iz, kWhat[kind]);
 }
 
 void HandleRemoteMotion(const nlohmann::json& payload) {
@@ -2900,6 +3184,7 @@ void HandleRemoteBomb(const nlohmann::json& payload) {
         return;
     }
 
+    NoteRemoteCause("bomb");
     std::lock_guard<std::recursive_mutex> lock(sMutex);
     if (sGhostRequests.size() >= kMaxGhostRequests) {
         return;

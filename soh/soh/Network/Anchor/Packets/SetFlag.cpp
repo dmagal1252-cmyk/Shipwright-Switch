@@ -55,6 +55,9 @@ void Anchor::HandlePacket_SetFlag(nlohmann::json payload) {
     }
     s16 flagType = payload.at("flagType").get<s16>();
     s16 flag = payload.at("flag").get<s16>();
+    if (sceneNum == (gPlayState != nullptr ? gPlayState->sceneNum : -1)) {
+        Coop::NoteRemoteCause(flagType == FLAG_SCENE_SWITCH ? "switch flag" : "scene flag");
+    }
 
     // sceneNum == SCENE_ID_MAX is a sentinel meaning "global flag" (handled below); only larger
     // values would index gSaveContext.sceneFlags out of bounds.

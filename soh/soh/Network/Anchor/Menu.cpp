@@ -244,6 +244,13 @@ void AnchorMainMenu(WidgetInfo& info) {
                                 .Tooltip("Platforms, fans, rollers and guillotines that move on their own are kept at the "
                                          "same point of their cycle as the room owner's: yours is sped up when it is "
                                          "behind and held back when it is ahead. Turn it off if a mechanism misbehaves."));
+    UIWidgets::CVarCheckbox("Record Animations for Comparison (Developer)", CVAR_REMOTE_ANCHOR("Coop.Probe"),
+                            UIWidgets::CheckboxOptions()
+                                .Color(THEME_COLOR)
+                                .DefaultValue(false)
+                                .Tooltip("Writes to the co-op log what every piece of scenery does (moved, disappeared) "
+                                         "and whether a partner's event had just arrived. Comparing the logs of two "
+                                         "devices shows animations that were not carried over. Leave it off to play."));
     UIWidgets::CVarCheckbox("Adopt the Host's World When Joining", CVAR_REMOTE_ANCHOR("Coop.AdoptHostWorld"),
                             UIWidgets::CheckboxOptions()
                                 .Color(THEME_COLOR)
