@@ -101,6 +101,8 @@ class Anchor : public Network {
     void HandlePacket_ActorDefeated(nlohmann::json payload);
     void HandlePacket_SceneryBreak(nlohmann::json payload);
     void HandlePacket_BombSpawn(nlohmann::json payload);
+    void HandlePacket_WorldObject(nlohmann::json payload);
+    void HandlePacket_WorldMotion(nlohmann::json payload);
     void HandlePacket_AllClientState(nlohmann::json payload);
     void HandlePacket_ConsumeAdultTradeItem(nlohmann::json payload);
     void HandlePacket_DamagePlayer(nlohmann::json payload);
@@ -136,6 +138,8 @@ class Anchor : public Network {
     inline static const std::string ACTOR_DAMAGE = "ACTOR_DAMAGE";       // co-op: a hit on an enemy / boss
     inline static const std::string ACTOR_DEFEATED = "ACTOR_DEFEATED";   // co-op: an enemy / boss was defeated
     inline static const std::string SCENERY_BREAK = "SCENERY_BREAK";     // co-op: grass / pot / rock / crate broken
+    inline static const std::string WORLD_MOTION = "WORLD_MOTION";       // co-op: where the owner's moving / spinning mechanisms are
+    inline static const std::string WORLD_OBJECT = "WORLD_OBJECT";       // co-op: a push block settled / a torch was lit
     inline static const std::string BOMB_SPAWN = "BOMB_SPAWN";           // co-op: a bomb / bombchu was thrown or placed
     inline static const std::string ACTOR_STATE = "ACTOR_STATE";         // co-op: where the owner's enemies are
     inline static const std::string PLAYER_HEALTH = "PLAYER_HEALTH";     // co-op: a change of Link's health (shared health)
@@ -188,6 +192,9 @@ class Anchor : public Network {
     void SendPacket_ActorDamage(const CoopCore::HitEvent& hit);
     void SendPacket_ActorDefeated(const CoopCore::KillEvent& kill);
     void SendPacket_SceneryBreak(int32_t scene, int32_t room, int32_t actorId, int32_t x, int32_t y, int32_t z);
+    void SendPacket_WorldObject(int32_t kind, int32_t scene, int32_t actorId, int32_t ix, int32_t iy, int32_t iz,
+                                int32_t a, int32_t b, int32_t c);
+    void SendPacket_WorldMotion(int32_t scene, int32_t room, const nlohmann::json& entries);
     void SendPacket_BombSpawn(int32_t scene, int32_t actorId, int32_t x, int32_t y, int32_t z, int32_t rotY,
                               int32_t speedX100, int32_t velYX100, int32_t timer);
     void SendPacket_ClearTeamState(std::string teamId);

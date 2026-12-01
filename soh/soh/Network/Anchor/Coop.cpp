@@ -2,6 +2,7 @@
 #include "Anchor.h"
 
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <cmath>
 #include <cstdlib>
@@ -35,6 +36,8 @@ extern "C" {
 #include "soh/cvar_prefixes.h"
 #include "textures/parameter_static/parameter_static.h"
 #include "src/overlays/actors/ovl_En_Bom/z_en_bom.h"
+#include "src/overlays/actors/ovl_Obj_Oshihiki/z_obj_oshihiki.h"
+#include "src/overlays/actors/ovl_Obj_Syokudai/z_obj_syokudai.h"
 extern PlayState* gPlayState;
 extern Actor* gCoopUpdatingActor; // defined in z_actor.c: the actor whose own update is running
 }
@@ -1402,6 +1405,46 @@ struct TrackedBomb {
     bool announced = false;
 };
 
+// Push blocks and torches: what the partners told us, kept for a while so a block / torch that was not loaded here
+// (or not moved yet) is brought up to date when it is. `seq` grows with each news item: an actor applies each only once.
+struct ObjectNews {
+    int32_t kind = 0; // 0 push block, 1 torch
+    int32_t scene = -1;
+    int32_t ix = 0, iy = 0, iz = 0; // where the object spawned: its identity
+    int32_t a = 0, b = 0, c = 0;
+    int64_t sinceMs = 0;
+    int64_t seq = 0;
+};
+
+struct TrackedBlock {
+    int32_t ix = 0, iy = 0, iz = 0;
+    int32_t lastX = 0, lastY = 0, lastZ = 0; // where it was when we last told / were told
+    int64_t appliedSeq = 0;
+};
+
+// Moving / spinning mechanisms (platforms, lifts, fans, rollers, guillotines...): found by watching what moves.
+struct MotionTrack {
+    int32_t ix = 0, iy = 0, iz = 0; // where it spawned: identity
+    Vec3f prevPos = { 0, 0, 0 };
+    Vec3s prevRot = { 0, 0, 0 };
+    Vec3s prevShape = { 0, 0, 0 };
+    int64_t movedFrame = -1000;
+    int64_t appliedFrame = 0;
+};
+
+struct MotionNews {
+    float x = 0, y = 0, z = 0;
+    int16_t rot[3] = { 0, 0, 0 };
+    int16_t shape[3] = { 0, 0, 0 };
+    int64_t frame = 0; // when it arrived
+};
+
+struct TrackedTorch {
+    int32_t ix = 0, iy = 0, iz = 0;
+    int16_t lastTimer = 0;
+    int64_t appliedSeq = 0;
+};
+
 constexpr int64_t kSceneryMemoryMs = 45000; // a partner's break is remembered this long for copies not loaded yet
 constexpr size_t kMaxSceneryMemory = 1024;
 constexpr size_t kMaxGhostRequests = 8;
@@ -1414,6 +1457,21 @@ std::vector<PendingScenery> sSceneryPending;
 std::vector<GhostRequest> sGhostRequests;
 std::set<Actor*> sGhostBombs; // bombs we spawned for a partner: never announced back
 std::map<Actor*, TrackedBomb> sBombs;
+std::vector<ObjectNews> sObjectNews;
+int64_t sObjectSeq = 0;
+std::map<Actor*, TrackedBlock> sBlocks;
+std::map<Actor*, TrackedTorch> sTorches;
+std::map<Actor*, MotionTrack> sMotion;
+std::map<std::array<int32_t, 4>, MotionNews> sMotionNews; // (actor id, spawn x, y, z) -> where the owner has it
+int sMotionTick = 0;
+constexpr int kMotionSendEveryFrames = 4;   // 5 packets per second
+constexpr int kMotionActiveFrames = 40;     // a mechanism that moved this recently is sent
+constexpr size_t kMaxMotionEntries = 64;
+constexpr float kMotionSnapEpsilon = 0.5f;  // closer than this: leave it alone
+constexpr int64_t kObjectMemoryMs = 600000; // a partner's push / torch news is kept 10 minutes
+constexpr size_t kMaxObjectNews = 256;
+constexpr int kObjectTolerance = 3;
+constexpr int kBlockMoveEpsilon = 2;
 std::set<Actor*> sKusaIntact; // grass seen not cut at the last check (to notice the cut stump)
 
 void ResetWorldState() {
@@ -1423,6 +1481,11 @@ void ResetWorldState() {
     sGhostBombs.clear();
     sBombs.clear();
     sKusaIntact.clear();
+    sObjectNews.clear();
+    sBlocks.clear();
+    sTorches.clear();
+    sMotion.clear();
+    sMotionNews.clear();
 }
 
 bool WorldShareEnabled() {
@@ -1602,6 +1665,245 @@ void TickBombs() {
     sGhostBombs.swap(ghostsSeen);
 }
 
+const ObjectNews* LatestNews(int32_t kind, int32_t ix, int32_t iy, int32_t iz) {
+    const ObjectNews* best = nullptr;
+    for (const ObjectNews& n : sObjectNews) {
+        if (n.kind == kind && n.scene == gPlayState->sceneNum && std::abs(n.ix - ix) <= kObjectTolerance &&
+            std::abs(n.iy - iy) <= kObjectTolerance && std::abs(n.iz - iz) <= kObjectTolerance &&
+            (best == nullptr || n.seq > best->seq)) {
+            best = &n;
+        }
+    }
+    return best;
+}
+
+// Push blocks: a block that stopped somewhere new is announced (its final place, not the push); news from a partner is
+// applied when the block is at rest here. Movement itself is not replayed: the block just ends up where it was left.
+void TickPushBlocks() {
+    std::map<Actor*, TrackedBlock> next;
+    for (Actor* actor = gPlayState->actorCtx.actorLists[ACTORCAT_PROP].head; actor != nullptr; actor = actor->next) {
+        if (actor->id != ACTOR_OBJ_OSHIHIKI || actor->update == nullptr || actor->init != nullptr) {
+            continue;
+        }
+        ObjOshihiki* block = reinterpret_cast<ObjOshihiki*>(actor);
+        const int32_t curX = static_cast<int32_t>(std::lround(actor->world.pos.x));
+        const int32_t curY = static_cast<int32_t>(std::lround(actor->world.pos.y));
+        const int32_t curZ = static_cast<int32_t>(std::lround(actor->world.pos.z));
+
+        TrackedBlock tracked;
+        auto it = sBlocks.find(actor);
+        if (it != sBlocks.end()) {
+            tracked = it->second;
+        } else {
+            tracked.ix = static_cast<int32_t>(std::lround(actor->home.pos.x));
+            tracked.iy = static_cast<int32_t>(std::lround(actor->home.pos.y));
+            tracked.iz = static_cast<int32_t>(std::lround(actor->home.pos.z));
+            tracked.lastX = curX;
+            tracked.lastY = curY;
+            tracked.lastZ = curZ;
+        }
+
+        const bool moving = (block->stateFlags & (PUSHBLOCK_PUSH | PUSHBLOCK_SETUP_PUSH | PUSHBLOCK_FALL |
+                                                  PUSHBLOCK_SETUP_FALL | PUSHBLOCK_MOVE_UNDER)) != 0;
+        if (!moving) {
+            const ObjectNews* news = LatestNews(0, tracked.ix, tracked.iy, tracked.iz);
+            if (news != nullptr && news->seq > tracked.appliedSeq) {
+                tracked.appliedSeq = news->seq;
+                if (std::abs(news->a - curX) > kBlockMoveEpsilon || std::abs(news->b - curY) > kBlockMoveEpsilon ||
+                    std::abs(news->c - curZ) > kBlockMoveEpsilon) {
+                    actor->world.pos.x = static_cast<float>(news->a);
+                    actor->world.pos.y = static_cast<float>(news->b);
+                    actor->world.pos.z = static_cast<float>(news->c);
+                    actor->prevPos = actor->world.pos;
+                    actor->home.pos.x = actor->world.pos.x;
+                    actor->home.pos.z = actor->world.pos.z;
+                    tracked.lastX = news->a;
+                    tracked.lastY = news->b;
+                    tracked.lastZ = news->c;
+                    CoopLog("push block (%d,%d,%d) moved to (%d,%d,%d) like the partner left it", tracked.ix,
+                            tracked.iy, tracked.iz, news->a, news->b, news->c);
+                }
+            } else if (std::abs(curX - tracked.lastX) > kBlockMoveEpsilon ||
+                       std::abs(curY - tracked.lastY) > kBlockMoveEpsilon ||
+                       std::abs(curZ - tracked.lastZ) > kBlockMoveEpsilon) {
+                tracked.lastX = curX;
+                tracked.lastY = curY;
+                tracked.lastZ = curZ;
+                Anchor::Instance->SendPacket_WorldObject(0, gPlayState->sceneNum, actor->id, tracked.ix, tracked.iy,
+                                                         tracked.iz, curX, curY, curZ);
+                sStats.objectsOut++;
+                CoopLog("sent push block (%d,%d,%d) now at (%d,%d,%d)", tracked.ix, tracked.iy, tracked.iz, curX,
+                        curY, curZ);
+            }
+        }
+        next[actor] = tracked;
+    }
+    sBlocks.swap(next);
+}
+
+// Torches: lighting one (fire arrow, stick, spell...) lights it for the partners too, with the time it has left.
+void TickTorches() {
+    std::map<Actor*, TrackedTorch> next;
+    const int64_t nowMs = NowMs();
+    for (Actor* actor = gPlayState->actorCtx.actorLists[ACTORCAT_PROP].head; actor != nullptr; actor = actor->next) {
+        if (actor->id != ACTOR_OBJ_SYOKUDAI || actor->update == nullptr || actor->init != nullptr) {
+            continue;
+        }
+        ObjSyokudai* torch = reinterpret_cast<ObjSyokudai*>(actor);
+
+        TrackedTorch tracked;
+        auto it = sTorches.find(actor);
+        if (it != sTorches.end()) {
+            tracked = it->second;
+        } else {
+            tracked.ix = static_cast<int32_t>(std::lround(actor->home.pos.x));
+            tracked.iy = static_cast<int32_t>(std::lround(actor->home.pos.y));
+            tracked.iz = static_cast<int32_t>(std::lround(actor->home.pos.z));
+            tracked.lastTimer = torch->litTimer; // as it is born (lit for good by a flag, or dark)
+        }
+
+        const ObjectNews* news = LatestNews(1, tracked.ix, tracked.iy, tracked.iz);
+        if (news != nullptr && news->seq > tracked.appliedSeq) {
+            tracked.appliedSeq = news->seq;
+            if (torch->litTimer == 0) {
+                int32_t timer = news->a;
+                if (timer > 0) {
+                    timer -= static_cast<int32_t>((nowMs - news->sinceMs) / 50); // 20 game frames per second
+                }
+                if (timer != 0) {
+                    torch->litTimer = static_cast<int16_t>(timer);
+                    CoopLog("torch (%d,%d,%d) lit like the partner's (timer %d)", tracked.ix, tracked.iy, tracked.iz,
+                            static_cast<int>(timer));
+                }
+            }
+        } else if (tracked.lastTimer == 0 && torch->litTimer != 0) {
+            Anchor::Instance->SendPacket_WorldObject(1, gPlayState->sceneNum, actor->id, tracked.ix, tracked.iy,
+                                                     tracked.iz, torch->litTimer, 0, 0);
+            sStats.objectsOut++;
+            CoopLog("sent torch (%d,%d,%d) lit (timer %d)", tracked.ix, tracked.iy, tracked.iz,
+                    static_cast<int>(torch->litTimer));
+        }
+        tracked.lastTimer = torch->litTimer;
+        next[actor] = tracked;
+    }
+    sTorches.swap(next);
+}
+
+// What counts as a mechanism: background (dyna) actors and a few props, except the ones that must stay local on
+// purpose (water level, the Forest Temple elevator) and doors (opened by whoever walks through).
+bool IsMotionCandidate(const Actor* actor) {
+    switch (actor->id) {
+        case ACTOR_BG_MIZU_WATER:
+        case ACTOR_BG_HAKA_WATER:
+        case ACTOR_BG_MORI_ELEVATOR:
+        case ACTOR_DOOR_SHUTTER:
+        case ACTOR_EN_DOOR:
+        case ACTOR_DOOR_KILLER:
+        case ACTOR_DOOR_ANA:
+        case ACTOR_BG_TOKI_SWD:
+        case ACTOR_BG_HEAVY_BLOCK:
+            return false;
+        case ACTOR_BG_HIDAN_FWBIG:
+        case ACTOR_BG_HAKA_SGAMI:
+        case ACTOR_BG_YDAN_MARUTA:
+        case ACTOR_BG_MIZU_UZU:
+            return true;
+        default:
+            return actor->category == ACTORCAT_BG;
+    }
+}
+
+bool Differs(const Vec3s& a, const Vec3s& b) {
+    return a.x != b.x || a.y != b.y || a.z != b.z;
+}
+
+// Owner: tell where the mechanisms that are moving are. Others: pull ours to the owner's place.
+void TickMotion() {
+    static uint32_t sLastMotionOwner = 0;
+    if (sOwnerId != sLastMotionOwner) {
+        // Another device owns the room now (the old owner left, or a newcomer took part): what the old one said is stale.
+        // This device's own mechanisms carry on from where they were, and the news of the new owner starts afresh.
+        sLastMotionOwner = sOwnerId;
+        sMotionNews.clear();
+    }
+    const int64_t frame = static_cast<int64_t>(gPlayState->gameplayFrames);
+    const bool owner = sWasOwner && !sPuppetRoom;
+    const bool follower = sPuppetRoom && SyncPositionsEnabled();
+    nlohmann::json entries = nlohmann::json::array();
+    std::map<Actor*, MotionTrack> next;
+
+    const int categories[2] = { ACTORCAT_BG, ACTORCAT_PROP };
+    for (int category : categories) {
+        for (Actor* actor = gPlayState->actorCtx.actorLists[category].head; actor != nullptr; actor = actor->next) {
+            if (actor->update == nullptr || actor->init != nullptr || !IsMotionCandidate(actor)) {
+                continue;
+            }
+            MotionTrack track;
+            auto it = sMotion.find(actor);
+            if (it != sMotion.end()) {
+                track = it->second;
+                if (std::fabs(actor->world.pos.x - track.prevPos.x) > 0.01f ||
+                    std::fabs(actor->world.pos.y - track.prevPos.y) > 0.01f ||
+                    std::fabs(actor->world.pos.z - track.prevPos.z) > 0.01f || Differs(actor->world.rot, track.prevRot) ||
+                    Differs(actor->shape.rot, track.prevShape)) {
+                    track.movedFrame = frame;
+                }
+            } else {
+                track.ix = static_cast<int32_t>(std::lround(actor->home.pos.x));
+                track.iy = static_cast<int32_t>(std::lround(actor->home.pos.y));
+                track.iz = static_cast<int32_t>(std::lround(actor->home.pos.z));
+            }
+
+            if (follower) {
+                auto news = sMotionNews.find({ actor->id, track.ix, track.iy, track.iz });
+                if (news != sMotionNews.end() && news->second.frame > track.appliedFrame) {
+                    const MotionNews& n = news->second;
+                    track.appliedFrame = n.frame;
+                    const float dx = n.x - actor->world.pos.x;
+                    const float dy = n.y - actor->world.pos.y;
+                    const float dz = n.z - actor->world.pos.z;
+                    const float drift = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    const bool rotOff = actor->world.rot.x != n.rot[0] || actor->world.rot.y != n.rot[1] ||
+                                        actor->world.rot.z != n.rot[2] || actor->shape.rot.x != n.shape[0] ||
+                                        actor->shape.rot.y != n.shape[1] || actor->shape.rot.z != n.shape[2];
+                    if (drift > kMotionSnapEpsilon || rotOff) {
+                        actor->world.pos.x = n.x;
+                        actor->world.pos.y = n.y;
+                        actor->world.pos.z = n.z;
+                        actor->world.rot.x = n.rot[0];
+                        actor->world.rot.y = n.rot[1];
+                        actor->world.rot.z = n.rot[2];
+                        actor->shape.rot.x = n.shape[0];
+                        actor->shape.rot.y = n.shape[1];
+                        actor->shape.rot.z = n.shape[2];
+                        sStats.motionSnaps++;
+                        if (drift > 12.0f) {
+                            sStats.motionBigSnaps++;
+                        }
+                        track.movedFrame = frame; // we moved it: it counts as moving for the next frame's comparison
+                    }
+                }
+            } else if (owner && frame - track.movedFrame <= kMotionActiveFrames && entries.size() < kMaxMotionEntries) {
+                entries.push_back(nlohmann::json::array(
+                    { actor->id, track.ix, track.iy, track.iz, Json::Round1(actor->world.pos.x), Json::Round1(actor->world.pos.y),
+                      Json::Round1(actor->world.pos.z), actor->world.rot.x, actor->world.rot.y, actor->world.rot.z,
+                      actor->shape.rot.x, actor->shape.rot.y, actor->shape.rot.z }));
+            }
+
+            track.prevPos = actor->world.pos;
+            track.prevRot = actor->world.rot;
+            track.prevShape = actor->shape.rot;
+            next[actor] = track;
+        }
+    }
+    sMotion.swap(next);
+
+    if (owner && !entries.empty() && (++sMotionTick % kMotionSendEveryFrames) == 0) {
+        Anchor::Instance->SendPacket_WorldMotion(gPlayState->sceneNum, gPlayState->roomCtx.curRoom.num, entries);
+        sStats.motionSent++;
+    }
+}
+
 void TickWorld() {
     if (!WorldSyncActive()) {
         sSceneryPending.clear();
@@ -1609,11 +1911,24 @@ void TickWorld() {
         sGhostBombs.clear();
         sBombs.clear();
         sKusaIntact.clear();
+        sBlocks.clear();
+        sTorches.clear();
+        sMotion.clear();
+        sMotionNews.clear();
         return;
     }
     ExpireSceneryMemory();
+    {
+        const int64_t now = NowMs();
+        sObjectNews.erase(std::remove_if(sObjectNews.begin(), sObjectNews.end(),
+                                         [now](const ObjectNews& n) { return now - n.sinceMs > kObjectMemoryMs; }),
+                          sObjectNews.end());
+    }
     TickGrassStumps();
     TickBombs();
+    TickPushBlocks();
+    TickTorches();
+    TickMotion();
 }
 
 // The kind of hit that breaks this particular object: one its own collider accepts (pots and grass take almost
@@ -1744,6 +2059,10 @@ void OnWorldSceneInit() {
     sGhostBombs.clear();
     sBombs.clear();
     sKusaIntact.clear();
+    sBlocks.clear();
+    sTorches.clear();
+    sMotion.clear();
+    sMotionNews.clear();
 }
 
 void HandleRemoteScenery(const nlohmann::json& payload) {
@@ -1787,6 +2106,108 @@ void HandleRemoteScenery(const nlohmann::json& payload) {
         CoopLog("recv scenery break actor=0x%X at (%d,%d,%d) (not loaded here, remembered)", key.actorId, key.x,
                 key.y, key.z);
     }
+}
+
+void HandleRemoteObject(const nlohmann::json& payload) {
+    int64_t kind, scene, actorId, ix, iy, iz, a, b, c;
+    if (!payload.is_object() || !Json::GetInt(payload, "kind", 0, 1, kind) ||
+        !Json::GetInt(payload, "scene", 0, 0x7FFF, scene) || !Json::GetInt(payload, "actorId", 0, 0x7FFF, actorId) ||
+        !Json::GetInt(payload, "ix", -32768, 32767, ix) || !Json::GetInt(payload, "iy", -32768, 32767, iy) ||
+        !Json::GetInt(payload, "iz", -32768, 32767, iz) || !Json::GetInt(payload, "a", -32768, 32767, a) ||
+        !Json::GetInt(payload, "b", -32768, 32767, b) || !Json::GetInt(payload, "c", -32768, 32767, c) ||
+        (kind == 0 && actorId != ACTOR_OBJ_OSHIHIKI) || (kind == 1 && actorId != ACTOR_OBJ_SYOKUDAI)) {
+        sStats.badPackets++;
+        SPDLOG_WARN("[Coop] malformed WORLD_OBJECT packet ignored");
+        return;
+    }
+    if (!FromSameInstance(payload)) {
+        sStats.otherAgeIgnored++;
+        return;
+    }
+    if (!WorldSyncActive()) {
+        return;
+    }
+
+    std::lock_guard<std::recursive_mutex> lock(sMutex);
+    ObjectNews news;
+    news.kind = static_cast<int32_t>(kind);
+    news.scene = static_cast<int32_t>(scene);
+    news.ix = static_cast<int32_t>(ix);
+    news.iy = static_cast<int32_t>(iy);
+    news.iz = static_cast<int32_t>(iz);
+    news.a = static_cast<int32_t>(a);
+    news.b = static_cast<int32_t>(b);
+    news.c = static_cast<int32_t>(c);
+    news.sinceMs = NowMs();
+    news.seq = ++sObjectSeq;
+    if (sObjectNews.size() >= kMaxObjectNews) {
+        sObjectNews.erase(sObjectNews.begin());
+    }
+    sObjectNews.push_back(news);
+    sStats.objectsIn++;
+    CoopLog("recv %s (%d,%d,%d) %s", kind == 0 ? "push block" : "torch", news.ix, news.iy, news.iz,
+            kind == 0 ? "stopped at a new place" : "lit");
+}
+
+void HandleRemoteMotion(const nlohmann::json& payload) {
+    int64_t scene, room;
+    auto list = payload.is_object() ? payload.find("e") : payload.end();
+    if (!payload.is_object() || !Json::GetInt(payload, "scene", 0, 0x7FFF, scene) ||
+        !Json::GetInt(payload, "room", 0, 127, room) || list == payload.end() || !list->is_array() ||
+        list->size() > kMaxMotionEntries) {
+        sStats.badPackets++;
+        SPDLOG_WARN("[Coop] malformed WORLD_MOTION packet ignored");
+        return;
+    }
+    sStats.motionReceived++;
+    if (!FromSameInstance(payload)) {
+        sStats.otherAgeIgnored++;
+        return;
+    }
+    if (!WorldSyncActive() || !SyncPositionsEnabled() || scene != gPlayState->sceneNum ||
+        room != gPlayState->roomCtx.curRoom.num) {
+        return;
+    }
+
+    uint32_t from = 0;
+    if (payload.contains("clientId") && payload.at("clientId").is_number_unsigned()) {
+        from = payload.at("clientId").get<uint32_t>();
+    }
+
+    std::lock_guard<std::recursive_mutex> lock(sMutex);
+    if (!sPuppetRoom || from != sOwnerId) {
+        return; // only the device that owns this room tells us where its mechanisms are
+    }
+    const int64_t frame = static_cast<int64_t>(gPlayState->gameplayFrames);
+    for (const auto& item : *list) {
+        if (!item.is_array() || item.size() != 13) {
+            sStats.badPackets++;
+            return;
+        }
+        double v[13];
+        for (size_t i = 0; i < 13; i++) {
+            if (!item[i].is_number()) {
+                sStats.badPackets++;
+                return;
+            }
+            v[i] = item[i].get<double>();
+        }
+        if (v[0] < 0 || v[0] > 0x7FFF) {
+            continue;
+        }
+        std::array<int32_t, 4> key = { static_cast<int32_t>(v[0]), static_cast<int32_t>(v[1]),
+                                       static_cast<int32_t>(v[2]), static_cast<int32_t>(v[3]) };
+        MotionNews& n = sMotionNews[key];
+        n.x = static_cast<float>(v[4]);
+        n.y = static_cast<float>(v[5]);
+        n.z = static_cast<float>(v[6]);
+        for (int i = 0; i < 3; i++) {
+            n.rot[i] = static_cast<int16_t>(v[7 + i]);
+            n.shape[i] = static_cast<int16_t>(v[10 + i]);
+        }
+        n.frame = frame + 1;
+    }
+    sLastStateFrame[from] = frame; // the owner is alive and simulating this room
 }
 
 void HandleRemoteBomb(const nlohmann::json& payload) {

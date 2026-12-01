@@ -117,6 +117,12 @@ struct Stats {
     uint32_t sceneryRemoved = 0;  // copies removed on spawn because the partner had already broken them
     uint32_t bombsOut = 0;        // bombs / bombchus thrown or placed here and announced
     uint32_t bombsIn = 0;         // partner's bombs / bombchus spawned here
+    uint32_t objectsOut = 0;      // push blocks that stopped / torches lit here and announced
+    uint32_t objectsIn = 0;       // the same, reported by a partner
+    uint32_t motionSent = 0;      // WORLD_MOTION packets sent (this device owned the room)
+    uint32_t motionReceived = 0;  // WORLD_MOTION packets received
+    uint32_t motionSnaps = 0;     // mechanisms pulled to the owner's place
+    uint32_t motionBigSnaps = 0;  // ... of which were more than 12 units off (out of phase)
     uint32_t badPackets = 0;
 };
 

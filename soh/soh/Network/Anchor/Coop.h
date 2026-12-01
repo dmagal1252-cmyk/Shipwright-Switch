@@ -50,6 +50,8 @@ void OnWorldActorSpawned(void* actor); // an actor was spawned: scenery that the
 void OnWorldSceneInit();               // a scene is loading: forget which room the world bookkeeping refers to
 void HandleRemoteScenery(const nlohmann::json& payload);
 void HandleRemoteBomb(const nlohmann::json& payload);
+void HandleRemoteObject(const nlohmann::json& payload); // push block moved / torch lit
+void HandleRemoteMotion(const nlohmann::json& payload); // owner's moving / spinning mechanisms
 void OnFrame(); // once per frame: bottle contents and healing that the game does not report by itself
 void DrawPartnerHearts(); // end of the world drawing: partners' hearts while the "show hearts" button is held
 void* EnemyTargetOverride(void* enemyActor, void* localPlayerActor);

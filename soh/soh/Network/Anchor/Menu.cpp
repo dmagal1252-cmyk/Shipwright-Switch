@@ -279,6 +279,10 @@ void AnchorMainMenu(WidgetInfo& info) {
         ImGui::Text("Scenery: broken here %u, reported by partners %u, applied %u, removed on spawn %u", coopStats.sceneryOut,
                     coopStats.sceneryIn, coopStats.sceneryBroken, coopStats.sceneryRemoved);
         ImGui::Text("Bombs: thrown here %u, partners' bombs spawned here %u", coopStats.bombsOut, coopStats.bombsIn);
+        ImGui::Text("Push blocks / torches: announced here %u, reported by partners %u", coopStats.objectsOut,
+                    coopStats.objectsIn);
+        ImGui::Text("Moving mechanisms: packets sent %u, received %u, pulled into place %u (%u were far off)",
+                    coopStats.motionSent, coopStats.motionReceived, coopStats.motionSnaps, coopStats.motionBigSnaps);
         ImGui::Text("Removed on spawn %u, target swaps %u, bad packets %u", coopStats.presetDead, coopStats.targetSwaps,
                     coopStats.badPackets);
         {

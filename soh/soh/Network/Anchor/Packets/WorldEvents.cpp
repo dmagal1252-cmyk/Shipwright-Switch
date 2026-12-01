@@ -59,3 +59,63 @@ void Anchor::SendPacket_BombSpawn(int32_t scene, int32_t actorId, int32_t x, int
 void Anchor::HandlePacket_BombSpawn(nlohmann::json payload) {
     Coop::HandleRemoteBomb(payload);
 }
+
+/**
+ * WORLD_OBJECT (kind 0 = push block settled at a new place, kind 1 = torch lit)
+ *
+ * The object is identified by its scene, actor id and the place where it spawned (ix, iy, iz). For a push block a, b, c
+ * is the place where it stopped; for a torch a is its light timer (-1 = lit for good).
+ */
+void Anchor::SendPacket_WorldObject(int32_t kind, int32_t scene, int32_t actorId, int32_t ix, int32_t iy, int32_t iz,
+                                    int32_t a, int32_t b, int32_t c) {
+    if (!IsSaveLoaded()) {
+        return;
+    }
+
+    nlohmann::json payload;
+    payload["type"] = WORLD_OBJECT;
+    payload["targetTeamId"] = CVarGetString(CVAR_REMOTE_ANCHOR("TeamId"), "default");
+    payload["kind"] = kind;
+    payload["scene"] = scene;
+    payload["actorId"] = actorId;
+    payload["ix"] = ix;
+    payload["iy"] = iy;
+    payload["iz"] = iz;
+    payload["a"] = a;
+    payload["b"] = b;
+    payload["c"] = c;
+
+    SendJsonToRemote(payload);
+}
+
+void Anchor::HandlePacket_WorldObject(nlohmann::json payload) {
+    Coop::HandleRemoteObject(payload);
+}
+
+/**
+ * WORLD_MOTION
+ *
+ * The device that owns a room (same election as the enemies) sends, about 5 times per second, where the room's moving or
+ * spinning mechanisms are (platforms, lifts, fans, rollers, guillotines, spiked logs...). The other devices keep running
+ * their own copy but are pulled to those places. Entries: [actorId, ix, iy, iz, x, y, z, rotX, rotY, rotZ, shapeX,
+ * shapeY, shapeZ] where (ix, iy, iz) is where the mechanism spawned (its identity).
+ */
+void Anchor::SendPacket_WorldMotion(int32_t scene, int32_t room, const nlohmann::json& entries) {
+    if (!IsSaveLoaded()) {
+        return;
+    }
+
+    nlohmann::json payload;
+    payload["type"] = WORLD_MOTION;
+    payload["targetTeamId"] = CVarGetString(CVAR_REMOTE_ANCHOR("TeamId"), "default");
+    payload["quiet"] = true; // sent many times per second, keep it out of the debug log
+    payload["scene"] = scene;
+    payload["room"] = room;
+    payload["e"] = entries;
+
+    SendJsonToRemote(payload);
+}
+
+void Anchor::HandlePacket_WorldMotion(nlohmann::json payload) {
+    Coop::HandleRemoteMotion(payload);
+}

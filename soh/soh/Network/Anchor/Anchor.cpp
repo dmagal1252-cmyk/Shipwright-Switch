@@ -142,6 +142,10 @@ void Anchor::ProcessIncomingPacketQueue() {
                 HandlePacket_SceneryBreak(payload);
             else if (packetType == BOMB_SPAWN)
                 HandlePacket_BombSpawn(payload);
+            else if (packetType == WORLD_OBJECT)
+                HandlePacket_WorldObject(payload);
+            else if (packetType == WORLD_MOTION)
+                HandlePacket_WorldMotion(payload);
             else if (packetType == ACTOR_STATE)
                 HandlePacket_ActorState(payload);
             else if (packetType == PLAYER_HEALTH)
