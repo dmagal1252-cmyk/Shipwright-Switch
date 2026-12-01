@@ -44,6 +44,7 @@ void Player_DetachHeldActor(PlayState* play, Player* player);
 #include "src/overlays/actors/ovl_Obj_Oshihiki/z_obj_oshihiki.h"
 #include "src/overlays/actors/ovl_Obj_Syokudai/z_obj_syokudai.h"
 #include "src/overlays/actors/ovl_Bg_Ydan_Sp/z_bg_ydan_sp.h"
+#include "src/overlays/actors/ovl_Obj_Lift/z_obj_lift.h"
 // The web's own phases (defined, not static, in z_bg_ydan_sp.c): replayed here for the partner's web
 void BgYdanSp_FloorWebIdle(BgYdanSp* web, PlayState* play);
 void BgYdanSp_FloorWebBreaking(BgYdanSp* web, PlayState* play);
@@ -51,6 +52,11 @@ void BgYdanSp_BurnFloorWeb(BgYdanSp* web, PlayState* play);
 void BgYdanSp_BurnWallWeb(BgYdanSp* web, PlayState* play);
 void BgYdanSp_WallWebIdle(BgYdanSp* web, PlayState* play);
 void BgYdanSp_BurnWeb(BgYdanSp* web, PlayState* play);
+void ObjLift_SetupShake(ObjLift* lift);
+void ObjLift_SetupFall(ObjLift* lift);
+void ObjLift_Wait(ObjLift* lift, PlayState* play);
+void ObjLift_Shake(ObjLift* lift, PlayState* play);
+void ObjLift_Fall(ObjLift* lift, PlayState* play);
 extern PlayState* gPlayState;
 extern Actor* gCoopUpdatingActor; // defined in z_actor.c: the actor whose own update is running
 }
@@ -1555,6 +1561,14 @@ struct TrackedWeb {
     int64_t appliedBurn = 0;
 };
 
+// Collapsing platforms (Obj_Lift): kind 4, a = 1 it began to shake, 2 it fell at once
+struct TrackedLift {
+    int32_t index = -1;
+    int32_t ix = 0, iy = 0, iz = 0;
+    int state = 0; // 0 = waiting, 1 = shaking, 2 = falling
+    int64_t appliedSeq = 0;
+};
+
 constexpr int64_t kSceneryMemoryMs = 45000; // a partner's break is remembered this long for copies not loaded yet
 constexpr size_t kMaxSceneryMemory = 1024;
 constexpr int64_t kObjectMemoryMs = 600000; // a partner's push / torch news is kept 10 minutes
@@ -1574,6 +1588,7 @@ int sMotionPackets = 0;
 std::map<Actor*, TrackedBlock> sBlocks;
 std::map<Actor*, TrackedTorch> sTorches;
 std::map<Actor*, TrackedWeb> sWebs;
+std::map<Actor*, TrackedLift> sLifts;
 std::map<Actor*, MotionTrack> sMotion;
 std::map<std::array<int32_t, 5>, MotionNews> sMotionNews; // (actor id, index, spawn x, y, z) -> where the owner has it
 int sMotionTick = 0;
@@ -1628,6 +1643,7 @@ void ResetWorldState() {
     sBlocks.clear();
     sTorches.clear();
     sWebs.clear();
+    sLifts.clear();
     sMotion.clear();
     sMotionNews.clear();
 }
@@ -2118,6 +2134,67 @@ void TickWebs() {
     sWebs.swap(next);
 }
 
+int LiftState(const ObjLift* lift) {
+    if (lift->actionFunc == ObjLift_Shake) {
+        return 1;
+    }
+    if (lift->actionFunc == ObjLift_Fall) {
+        return 2;
+    }
+    return 0;
+}
+
+// Collapsing platforms: stepping on one starts its shake and fall for us only; the partner's copy would stay solid until he
+// reloads the room (the game only looks at the flag when the platform is born). Same recipe as the web: when ours begins
+// to shake / fall the partners are told, and theirs goes through the same phases (shake 20 frames, fall, fragments, flag).
+void TickLifts() {
+    std::map<Actor*, TrackedLift> next;
+    for (Actor* actor = gPlayState->actorCtx.actorLists[ACTORCAT_BG].head; actor != nullptr; actor = actor->next) {
+        if (actor->id != ACTOR_OBJ_LIFT || actor->update == nullptr || actor->init != nullptr) {
+            continue;
+        }
+        ObjLift* lift = reinterpret_cast<ObjLift*>(actor);
+        TrackedLift tracked;
+        auto it = sLifts.find(actor);
+        if (it != sLifts.end()) {
+            tracked = it->second;
+        } else {
+            tracked.index = GetActorListIndex(actor);
+            tracked.ix = static_cast<int32_t>(std::lround(actor->home.pos.x));
+            tracked.iy = static_cast<int32_t>(std::lround(actor->home.pos.y));
+            tracked.iz = static_cast<int32_t>(std::lround(actor->home.pos.z));
+            tracked.state = LiftState(lift);
+        }
+        const int state = LiftState(lift);
+        if (state == 0 && lift->actionFunc == ObjLift_Wait) {
+            const ObjectNews* news = LatestNews(4, tracked.ix, tracked.iy, tracked.iz, tracked.index);
+            if (news != nullptr && news->seq > tracked.appliedSeq) {
+                tracked.appliedSeq = news->seq;
+                if (news->a == 2) {
+                    ObjLift_SetupFall(lift);
+                    tracked.state = 2;
+                } else {
+                    ObjLift_SetupShake(lift);
+                    tracked.state = 1;
+                }
+                CoopLog("platform (%d,%d,%d) collapsing like the partner's", tracked.ix, tracked.iy, tracked.iz);
+            }
+        }
+        if (state != tracked.state) {
+            if (tracked.state == 0 && state != 0) {
+                Anchor::Instance->SendPacket_WorldObject(4, gPlayState->sceneNum, gPlayState->roomCtx.curRoom.num,
+                                                         actor->id, tracked.index, tracked.ix, tracked.iy, tracked.iz,
+                                                         state, 0, 0);
+                sStats.objectsOut++;
+                CoopLog("sent platform (%d,%d,%d) collapsing (%d)", tracked.ix, tracked.iy, tracked.iz, state);
+            }
+            tracked.state = state;
+        }
+        next[actor] = tracked;
+    }
+    sLifts.swap(next);
+}
+
 // What counts as a mechanism: background (dyna) actors and a few props, except the ones that must stay local on
 // purpose (water level, the Forest Temple elevator) and doors (opened by whoever walks through).
 bool IsMotionCandidate(const Actor* actor) {
@@ -2555,6 +2632,7 @@ void TickWorld() {
         sBlocks.clear();
         sTorches.clear();
     sWebs.clear();
+    sLifts.clear();
         sMotion.clear();
         sMotionNews.clear();
         return;
@@ -2581,6 +2659,7 @@ void TickWorld() {
     TickPushBlocks();
     TickTorches();
     TickWebs();
+    TickLifts();
     TickMotion();
 }
 
@@ -2960,6 +3039,7 @@ void OnWorldSceneInit() {
     sBlocks.clear();
     sTorches.clear();
     sWebs.clear();
+    sLifts.clear();
     sMotion.clear();
     sMotionNews.clear();
 }
@@ -3018,13 +3098,13 @@ void HandleRemoteScenery(const nlohmann::json& payload) {
 
 void HandleRemoteObject(const nlohmann::json& payload) {
     int64_t kind, scene, room, actorId, index, ix, iy, iz, a, b, c;
-    if (!payload.is_object() || !Json::GetInt(payload, "kind", 0, 3, kind) ||
+    if (!payload.is_object() || !Json::GetInt(payload, "kind", 0, 4, kind) ||
         !Json::GetInt(payload, "scene", 0, 0x7FFF, scene) || !Json::GetInt(payload, "room", -1, 127, room) ||
         !Json::GetInt(payload, "index", -1, 0x7FFF, index) || !Json::GetInt(payload, "actorId", 0, 0x7FFF, actorId) ||
         !Json::GetInt(payload, "ix", -32768, 32767, ix) || !Json::GetInt(payload, "iy", -32768, 32767, iy) ||
         !Json::GetInt(payload, "iz", -32768, 32767, iz) || !Json::GetInt(payload, "a", -32768, 32767, a) ||
         !Json::GetInt(payload, "b", -32768, 32767, b) || !Json::GetInt(payload, "c", -32768, 32767, c) ||
-        (kind == 0 && actorId != ACTOR_OBJ_OSHIHIKI) || (kind == 1 && actorId != ACTOR_OBJ_SYOKUDAI) || (kind >= 2 && actorId != ACTOR_BG_YDAN_SP)) {
+        (kind == 0 && actorId != ACTOR_OBJ_OSHIHIKI) || (kind == 1 && actorId != ACTOR_OBJ_SYOKUDAI) || (kind >= 2 && kind <= 3 && actorId != ACTOR_BG_YDAN_SP) || (kind == 4 && actorId != ACTOR_OBJ_LIFT)) {
         sStats.badPackets++;
         SPDLOG_WARN("[Coop] malformed WORLD_OBJECT packet ignored");
         return;
@@ -3052,8 +3132,8 @@ void HandleRemoteObject(const nlohmann::json& payload) {
     news.c = static_cast<int32_t>(c);
     sObjectNews.Add(news, NowMs());
     sStats.objectsIn++;
-    static const char* const kNames[4] = { "push block", "torch", "web", "web" };
-    static const char* const kWhat[4] = { "stopped at a new place", "lit", "stretching", "burning" };
+    static const char* const kNames[5] = { "push block", "torch", "web", "web", "platform" };
+    static const char* const kWhat[5] = { "stopped at a new place", "lit", "stretching", "burning", "collapsing" };
     CoopLog("recv %s (%d,%d,%d) %s", kNames[kind], news.ix, news.iy, news.iz, kWhat[kind]);
 }
 
