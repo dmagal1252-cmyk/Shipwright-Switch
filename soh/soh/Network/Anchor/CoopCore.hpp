@@ -463,6 +463,13 @@ class HealthWatcher {
 // MARK: - Save backup (copy of the save file the first time a co-op session could change it)
 
 constexpr int kSaveBackupsKept = 10; // per save file
+// A flapping connection (drops and reconnects every few seconds) must not copy the save over and over: the same save file
+// is backed up at most once in this interval, whatever happens to the connection.
+constexpr int64_t kSaveBackupMinIntervalMs = 30LL * 60 * 1000;
+
+inline bool ShouldBackupSave(bool hasPrevious, int64_t lastMs, int64_t nowMs) {
+    return !hasPrevious || nowMs - lastMs >= kSaveBackupMinIntervalMs || nowMs < lastMs;
+}
 
 // "file2-20261130-193512.sav": file number is 1-based (as on disk); the stamp sorts in time order.
 inline std::string BackupFileName(int fileNum1Based, const std::string& stamp) {

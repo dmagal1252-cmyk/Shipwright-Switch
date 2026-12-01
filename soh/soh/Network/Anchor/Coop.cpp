@@ -70,7 +70,7 @@ uint16_t sSnapEvent[kEventWords];
 uint16_t sSnapItemGet[kItemGetWords];
 uint16_t sSnapInf[kInfWords];
 bool sFlagSnapValid = false;
-std::set<int> sBackedUpFiles; // save files already backed up during this connection
+std::map<int, int64_t> sLastBackupMs; // when each save file was last backed up (kept across reconnections)
 bool sBackupOnConnect = false;
 
 // Stand-in for the remote player's weapon. Remote hits are injected as if this collider had touched the enemy.
@@ -497,7 +497,6 @@ void Reset() {
     sHealth.Reset();
     sBottleGrants.Reset();
     sBottleSnapValid = false;
-    sBackedUpFiles.clear();
     sFlagSnapValid = false;
 }
 
@@ -784,10 +783,15 @@ void ResyncBottles() {
 }
 
 void BackupSave(int fileNum) {
-    if (fileNum < 0 || fileNum > 2 || sBackedUpFiles.count(fileNum) != 0) {
+    if (fileNum < 0 || fileNum > 2) {
         return;
     }
-    sBackedUpFiles.insert(fileNum); // once per connection, whatever happens below
+    auto last = sLastBackupMs.find(fileNum);
+    const int64_t now = NowMs();
+    if (!ShouldBackupSave(last != sLastBackupMs.end(), last != sLastBackupMs.end() ? last->second : 0, now)) {
+        return; // already backed up a moment ago (e.g. the connection dropped and came back)
+    }
+    sLastBackupMs[fileNum] = now; // whatever happens below, do not retry in a loop
     try {
         // same path the game uses (SaveManager::GetFileName is private): <app folder>/Save/file<N>.sav
         std::filesystem::path src = std::filesystem::path(Ship::Context::GetPathRelativeToAppDirectory("Save")) /
