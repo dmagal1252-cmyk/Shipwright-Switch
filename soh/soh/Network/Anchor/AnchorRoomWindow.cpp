@@ -1,6 +1,7 @@
 #include <ship/window/gui/IconsFontAwesome4.h>
 
 #include "Anchor.h"
+#include "Coop.h"
 #include "soh/OTRGlobals.h"
 #include "soh/util.h"
 #include "soh/Enhancements/randomizer/SeedContext.h"
@@ -90,6 +91,13 @@ void AnchorRoomWindow::DrawElement() {
                         ImVec4(1, 1, 1, 0.5f), "- %s",
                         SohUtils::GetSceneName(client.self ? gPlayState->sceneNum : client.sceneNum).c_str());
                 }
+            }
+
+            // A player of another Link age lives in another time: hidden and not sharing combat (see Coop::SameInstance)
+            if (!client.self && client.online && client.isSaveLoaded && Anchor::Instance->IsSaveLoaded() &&
+                client.sceneNum == gPlayState->sceneNum && !Coop::SameInstance(client.linkAge)) {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(1, 0.8f, 0.4f, 0.8f), "(%s)", client.linkAge == LINK_AGE_CHILD ? "child time" : "adult time");
             }
 
             if (Anchor::Instance->CanTeleportTo(client.clientId)) {

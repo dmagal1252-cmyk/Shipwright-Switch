@@ -64,6 +64,9 @@ HealthWatcher sHealth;
 BottleGrantWindow sBottleGrants;
 uint8_t sBottleSnap[kBottleSlots] = { 0xFF, 0xFF, 0xFF, 0xFF }; // contents of the four bottles one frame ago
 bool sBottleSnapValid = false;
+bool sDeathAnnounced = false;     // this death was already announced to the team (once per death)
+bool sPendingTeamDeath = false;   // the team failed while our Link could not die yet (cutscene, item, talking...)
+int64_t sPendingTeamDeathFrame = 0;
 // Quest flags safety net (see CoopCore.hpp): what each flag array looked like at the last check
 constexpr int kEventWords = 14, kItemGetWords = 4, kInfWords = 29; // infTable's last row (swordless flag) is not shared
 uint16_t sSnapEvent[kEventWords];
@@ -529,6 +532,8 @@ void Reset() {
     sPuppetRoom = false;
     sWasOwner = false;
     sWasAloneHere = false;
+    sPendingTeamDeath = false;
+    sDeathAnnounced = false;
     sOwnerRoomKey = -1;
     sLastStateFrame.clear();
     sLastClientScene.clear();
@@ -678,6 +683,9 @@ void OnLocalHealthChange(int16_t amount) {
         return;
     }
 
+    if (dead) {
+        sDeathAnnounced = true; // the death watch must not announce it a second time
+    }
     Anchor::Instance->SendPacket_PlayerHealth(amount, dead);
     sStats.healthSent++;
     CoopLog("sent health change %d%s", static_cast<int>(amount), dead ? " (Link died)" : "");
@@ -703,6 +711,12 @@ void TickHealing() {
     }
 }
 
+// A partner's health change can be applied to our Link right now (not in a cutscene, getting an item, or already dead)
+bool CanApplyRemoteHealthNow(const Player* self) {
+    return self != nullptr && !Player_InBlockingCsMode(gPlayState, const_cast<Player*>(self)) &&
+           !(self->stateFlags1 & (PLAYER_STATE1_IN_ITEM_CS | PLAYER_STATE1_GETTING_ITEM | PLAYER_STATE1_DEAD));
+}
+
 void HandleRemoteHealth(const nlohmann::json& payload) {
     int32_t delta = 0;
     bool kill = false;
@@ -723,9 +737,15 @@ void HandleRemoteHealth(const nlohmann::json& payload) {
 
     // Not during cutscenes / item pickups / while already dead (same rule as the PvP damage packet)
     Player* self = GET_PLAYER(gPlayState);
-    if (self == nullptr || Player_InBlockingCsMode(gPlayState, self) ||
-        (self->stateFlags1 & (PLAYER_STATE1_IN_ITEM_CS | PLAYER_STATE1_GETTING_ITEM | PLAYER_STATE1_DEAD))) {
-        CoopLog("ignored partner health change %d (cutscene / item / already dead)", static_cast<int>(delta));
+    if (!CanApplyRemoteHealthNow(self)) {
+        if (kill && self != nullptr && !(self->stateFlags1 & PLAYER_STATE1_DEAD)) {
+            // The team failed: this Link must die as soon as the game allows it, not be forgotten
+            sPendingTeamDeath = true;
+            sPendingTeamDeathFrame = static_cast<int64_t>(gPlayState->gameplayFrames);
+            CoopLog("team death is pending (cutscene / item / talking): applied as soon as possible");
+        } else {
+            CoopLog("ignored partner health change %d (cutscene / item / already dead)", static_cast<int>(delta));
+        }
         return;
     }
 
@@ -743,6 +763,9 @@ void HandleRemoteHealth(const nlohmann::json& payload) {
 
     gSaveContext.health = static_cast<s16>(after);
     sHealth.Rebase(after); // already counted: the healing detector must not send it back
+    if (kill) {
+        sDeathAnnounced = true; // we die because the team failed: do not announce it back
+    }
     if (after < before) {
         Actor_SetColorFilter(&self->actor, 0x4000, 0xFF, 0, 8); // the red flash of being hit
     }
@@ -974,6 +997,58 @@ void TickBossAlert() {
     }
 }
 
+// The team failed while our Link could not die yet: apply it as soon as it can (once per frame)
+void TickTeamDeath() {
+    if (!sPendingTeamDeath) {
+        return;
+    }
+    Anchor* anchor = Anchor::Instance;
+    Player* self = gPlayState != nullptr ? GET_PLAYER(gPlayState) : nullptr;
+    const uint8_t mode = anchor != nullptr ? anchor->roomState.coopHealthMode : 0;
+    const bool expired = gPlayState == nullptr ||
+                         static_cast<int64_t>(gPlayState->gameplayFrames) - sPendingTeamDeathFrame > 20 * 120;
+    if (expired || !SyncEnabled() || mode == HEALTH_INDEPENDENT || self == nullptr ||
+        (self->stateFlags1 & PLAYER_STATE1_DEAD)) {
+        sPendingTeamDeath = false; // too late, the room changed its rule, or this Link is already dead
+        return;
+    }
+    if (!CanApplyRemoteHealthNow(self)) {
+        return;
+    }
+    sPendingTeamDeath = false;
+    CoopLog("pending team death applied: %d -> 0", static_cast<int>(gSaveContext.health));
+    sDeathAnnounced = true;
+    gSaveContext.health = 0;
+    sHealth.Rebase(0);
+    sStats.healthApplied++;
+}
+
+// Safety net for a death that did not go through Health_ChangeBy: the game-over sequence for a REAL death (not a fairy
+// revival) is running, and the team has not been told yet.
+void TickDeathWatch() {
+    Anchor* anchor = Anchor::Instance;
+    if (gPlayState == nullptr || anchor == nullptr || !SyncEnabled() ||
+        anchor->roomState.coopHealthMode == HEALTH_INDEPENDENT) {
+        sDeathAnnounced = false;
+        return;
+    }
+    const auto state = gPlayState->gameOverCtx.state;
+    const bool realDeath = state >= GAMEOVER_DEATH_START && state < GAMEOVER_REVIVE_START;
+    if (!realDeath) {
+        if (gSaveContext.health > 0) {
+            sDeathAnnounced = false; // alive again (fairy revival, new life): the next death counts
+        }
+        return;
+    }
+    if (sDeathAnnounced) {
+        return;
+    }
+    sDeathAnnounced = true;
+    anchor->SendPacket_PlayerHealth(-1, true);
+    sStats.healthSent++;
+    CoopLog("sent health change -1 (Link died: noticed by the death watch)");
+}
+
 void TickHeartsButton(); // partner hearts, further down
 
 void OnFrame() {
@@ -985,6 +1060,8 @@ void OnFrame() {
         BackupSave(gSaveContext.fileNum);
     }
     TickBossAlert();
+    TickTeamDeath();
+    TickDeathWatch();
     TickBottles();
     TickQuestFlags();
     TickHealing();
