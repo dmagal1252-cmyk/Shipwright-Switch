@@ -922,23 +922,63 @@ inline bool PreferRemoteTarget(float distLocalSq, float distRemoteSq, float bias
 
 // MARK: - World events: scenery, push blocks, torches, bombs, mechanisms
 
-// Identity of a piece of scenery: scene + actor id + where it spawned. The same actor can differ by a unit or two between
-// devices (float rounding), so identities are compared with a small tolerance.
+// Rooms (scene, room) where somebody is: the world memory below only lives while its room is occupied, exactly like the
+// original game, where a room nobody is in starts over.
+using RoomSet = std::set<std::pair<int32_t, int32_t>>;
+constexpr int64_t kRoomEmptyGraceMs = 5000; // a player changing rooms is out of both for a moment: do not forget yet
+
+// What a memory entry needs to know to be forgotten with its room.
+struct RoomLife {
+    int32_t scene = -1;
+    int32_t room = -1; // -1 = unknown: never forgotten with the room
+    int64_t emptySinceMs = -1;
+};
+
+// Returns true when the entry must go: its room has been empty for the whole grace period.
+inline bool RoomLifeExpired(RoomLife& life, int64_t nowMs, const RoomSet& occupied, int64_t graceMs) {
+    if (life.room < 0) {
+        return false;
+    }
+    if (occupied.count({ life.scene, life.room }) != 0) {
+        life.emptySinceMs = -1;
+        return false;
+    }
+    if (life.emptySinceMs < 0) {
+        life.emptySinceMs = nowMs;
+        return false;
+    }
+    return nowMs - life.emptySinceMs >= graceMs;
+}
+
+// Identity of a piece of scenery / of an object: scene + actor id + where it spawned + its place in the room's actor
+// list (index, the same on every device for actors the room creates; -1 for actors created while playing). The place
+// alone is not enough (parts of one mechanism can share a spot), the index alone is not either (another room may reuse
+// it), so both must agree. The same actor can differ by a unit or two between devices (float rounding): small tolerance.
 struct SceneryKey {
     int32_t scene = -1;
     int32_t actorId = -1;
     int32_t x = 0, y = 0, z = 0;
+    int32_t index = -1;
 };
 
 constexpr int kSceneryTolerance = 3;
 
-inline bool SceneryMatches(const SceneryKey& a, const SceneryKey& b, int tolerance = kSceneryTolerance) {
+inline bool SamePlace(int32_t ax, int32_t ay, int32_t az, int32_t bx, int32_t by, int32_t bz, int tolerance) {
     auto within = [tolerance](int32_t p, int32_t q) { return (p > q ? p - q : q - p) <= tolerance; };
-    return a.scene == b.scene && a.actorId == b.actorId && within(a.x, b.x) && within(a.y, b.y) && within(a.z, b.z);
+    return within(ax, bx) && within(ay, by) && within(az, bz);
+}
+
+inline bool SameIndex(int32_t a, int32_t b) {
+    return a < 0 || b < 0 || a == b; // an unknown index (-1) does not tell two actors apart
+}
+
+inline bool SceneryMatches(const SceneryKey& a, const SceneryKey& b, int tolerance = kSceneryTolerance) {
+    return a.scene == b.scene && a.actorId == b.actorId && SameIndex(a.index, b.index) &&
+           SamePlace(a.x, a.y, a.z, b.x, b.y, b.z, tolerance);
 }
 
 // What the partners broke, remembered for a while so copies that were not loaded yet (or that a spawner brings back) are
-// removed when they appear. Bounded in size and in time.
+// removed when they appear. Bounded in size, in time, and by the life of the room.
 class SceneryMemory {
   public:
     SceneryMemory(int64_t keepMs, size_t capacity) : keepMs(keepMs), capacity(capacity) {}
@@ -952,16 +992,28 @@ class SceneryMemory {
         return false;
     }
 
-    void Mark(const SceneryKey& key, int64_t nowMs) {
+    void Mark(const SceneryKey& key, int64_t nowMs, int32_t room = -1) {
         if (entries.size() >= capacity) {
             entries.erase(entries.begin());
         }
-        entries.push_back({ key, nowMs });
+        Entry e;
+        e.key = key;
+        e.sinceMs = nowMs;
+        e.life.scene = key.scene;
+        e.life.room = room;
+        entries.push_back(e);
     }
 
     void Expire(int64_t nowMs) {
         entries.erase(std::remove_if(entries.begin(), entries.end(),
                                      [&](const Entry& e) { return nowMs - e.sinceMs > keepMs; }),
+                      entries.end());
+    }
+
+    // Forget what belongs to rooms nobody has been in for the grace period.
+    void PurgeUnoccupied(int64_t nowMs, const RoomSet& occupied, int64_t graceMs = kRoomEmptyGraceMs) {
+        entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                     [&](Entry& e) { return RoomLifeExpired(e.life, nowMs, occupied, graceMs); }),
                       entries.end());
     }
 
@@ -979,6 +1031,7 @@ class SceneryMemory {
     struct Entry {
         SceneryKey key;
         int64_t sinceMs = 0;
+        RoomLife life;
     };
     int64_t keepMs;
     size_t capacity;
@@ -986,14 +1039,18 @@ class SceneryMemory {
 };
 
 // News about a push block (kind 0: it stopped at (a, b, c)) or a torch (kind 1: lit with timer a), identified by where the
-// object spawned. Every device keeps what it hears, so the memory never depends on one player staying in the room.
+// object spawned and its index. Every device keeps what it hears, so the memory never depends on one player staying in
+// the room; it is forgotten when its room has been empty for a while (the room starts over, as in the game).
 struct ObjectNews {
     int32_t kind = 0;
     int32_t scene = -1;
+    int32_t room = -1;
+    int32_t index = -1;
     int32_t ix = 0, iy = 0, iz = 0;
     int32_t a = 0, b = 0, c = 0;
     int64_t sinceMs = 0;
     int64_t seq = 0;
+    int64_t emptySinceMs = -1;
 };
 
 constexpr int kObjectTolerance = 3;
@@ -1006,9 +1063,11 @@ class ObjectNewsStore {
     int64_t Add(ObjectNews news, int64_t nowMs) {
         news.sinceMs = nowMs;
         news.seq = ++lastSeq;
+        news.emptySinceMs = -1;
         // a newer news about the same object replaces the older one
         for (size_t i = 0; i < items.size(); i++) {
-            if (items[i].kind == news.kind && items[i].scene == news.scene && Near(items[i], news.ix, news.iy, news.iz)) {
+            if (items[i].kind == news.kind && items[i].scene == news.scene &&
+                Near(items[i], news.ix, news.iy, news.iz, news.index)) {
                 items.erase(items.begin() + i);
                 break;
             }
@@ -1020,10 +1079,11 @@ class ObjectNewsStore {
         return news.seq;
     }
 
-    const ObjectNews* Latest(int32_t kind, int32_t scene, int32_t ix, int32_t iy, int32_t iz) const {
+    const ObjectNews* Latest(int32_t kind, int32_t scene, int32_t ix, int32_t iy, int32_t iz, int32_t index = -1) const {
         const ObjectNews* best = nullptr;
         for (const ObjectNews& n : items) {
-            if (n.kind == kind && n.scene == scene && Near(n, ix, iy, iz) && (best == nullptr || n.seq > best->seq)) {
+            if (n.kind == kind && n.scene == scene && Near(n, ix, iy, iz, index) &&
+                (best == nullptr || n.seq > best->seq)) {
                 best = &n;
             }
         }
@@ -1035,6 +1095,20 @@ class ObjectNewsStore {
                     items.end());
     }
 
+    void PurgeUnoccupied(int64_t nowMs, const RoomSet& occupied, int64_t graceMs = kRoomEmptyGraceMs) {
+        items.erase(std::remove_if(items.begin(), items.end(),
+                                   [&](ObjectNews& n) {
+                                       RoomLife life;
+                                       life.scene = n.scene;
+                                       life.room = n.room;
+                                       life.emptySinceMs = n.emptySinceMs;
+                                       bool gone = RoomLifeExpired(life, nowMs, occupied, graceMs);
+                                       n.emptySinceMs = life.emptySinceMs;
+                                       return gone;
+                                   }),
+                    items.end());
+    }
+
     void Clear() {
         items.clear();
     }
@@ -1043,9 +1117,8 @@ class ObjectNewsStore {
     }
 
   private:
-    static bool Near(const ObjectNews& n, int32_t ix, int32_t iy, int32_t iz) {
-        auto within = [](int32_t p, int32_t q) { return (p > q ? p - q : q - p) <= kObjectTolerance; };
-        return within(n.ix, ix) && within(n.iy, iy) && within(n.iz, iz);
+    static bool Near(const ObjectNews& n, int32_t ix, int32_t iy, int32_t iz, int32_t index) {
+        return SameIndex(n.index, index) && SamePlace(n.ix, n.iy, n.iz, ix, iy, iz, kObjectTolerance);
     }
     int64_t keepMs;
     size_t capacity;
@@ -1063,7 +1136,8 @@ inline int32_t TorchTimerAfterDelay(int32_t timer, int64_t elapsedMs) {
     return timer;
 }
 
-// A bomb is announced the moment it leaves our Link's hands: seen held, then not held any more, once.
+// A bomb is announced every time it leaves our Link's hands: seen held, then not held any more. `announced` = the
+// partners already know this bomb (they have a copy), so the next release only moves their copy.
 struct BombTrack {
     bool heldByUs = false;
     bool announced = false;
@@ -1076,11 +1150,16 @@ inline bool BombObserve(BombTrack& track, bool heldByUs, int32_t fuseLeft) {
         track.heldByUs = true;
         return false;
     }
-    if (track.heldByUs && !track.announced) {
-        track.announced = true;
+    if (track.heldByUs) {
+        track.heldByUs = false;
         return fuseLeft >= kMinAnnouncedFuse;
     }
     return false;
+}
+
+// Network number of a bomb: the same on every device, made of the creator's client id and a counter. Never 0.
+inline uint32_t BombNetId(uint32_t clientId, uint32_t counter) {
+    return 0x40000000u | ((clientId & 0x7FFFFu) << 11) | (counter & 0x7FFu);
 }
 
 // The fuse a partner's bomb gets here: a few frames went by on the way, never less than a short fuse.

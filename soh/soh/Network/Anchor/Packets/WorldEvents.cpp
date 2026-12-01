@@ -12,7 +12,8 @@
  *    the same fuse left, so both explosions (and what they break: walls, enemies, scenery) happen on both screens.
  */
 
-void Anchor::SendPacket_SceneryBreak(int32_t scene, int32_t room, int32_t actorId, int32_t x, int32_t y, int32_t z) {
+void Anchor::SendPacket_SceneryBreak(int32_t scene, int32_t room, int32_t actorId, int32_t index, int32_t x, int32_t y,
+                                     int32_t z) {
     if (!IsSaveLoaded()) {
         return;
     }
@@ -23,6 +24,7 @@ void Anchor::SendPacket_SceneryBreak(int32_t scene, int32_t room, int32_t actorI
     payload["scene"] = scene;
     payload["room"] = room;
     payload["actorId"] = actorId;
+    payload["index"] = index;
     payload["x"] = x;
     payload["y"] = y;
     payload["z"] = z;
@@ -35,7 +37,7 @@ void Anchor::HandlePacket_SceneryBreak(nlohmann::json payload) {
 }
 
 void Anchor::SendPacket_BombSpawn(int32_t scene, int32_t actorId, int32_t x, int32_t y, int32_t z, int32_t rotY,
-                                  int32_t speedX100, int32_t velYX100, int32_t timer) {
+                                  int32_t speedX100, int32_t velYX100, int32_t timer, uint32_t netId, bool move) {
     if (!IsSaveLoaded()) {
         return;
     }
@@ -52,6 +54,8 @@ void Anchor::SendPacket_BombSpawn(int32_t scene, int32_t actorId, int32_t x, int
     payload["speed"] = speedX100;
     payload["velY"] = velYX100;
     payload["timer"] = timer;
+    payload["netId"] = netId;
+    payload["move"] = move ? 1 : 0;
 
     SendJsonToRemote(payload);
 }
@@ -63,11 +67,12 @@ void Anchor::HandlePacket_BombSpawn(nlohmann::json payload) {
 /**
  * WORLD_OBJECT (kind 0 = push block settled at a new place, kind 1 = torch lit)
  *
- * The object is identified by its scene, actor id and the place where it spawned (ix, iy, iz). For a push block a, b, c
+ * The object is identified by its scene, actor id, index in the room's actor list and the place where it spawned (ix,
+ * iy, iz); `room` is the room it belongs to (the memory of it ends when nobody is in that room). For a push block a, b, c
  * is the place where it stopped; for a torch a is its light timer (-1 = lit for good).
  */
-void Anchor::SendPacket_WorldObject(int32_t kind, int32_t scene, int32_t actorId, int32_t ix, int32_t iy, int32_t iz,
-                                    int32_t a, int32_t b, int32_t c) {
+void Anchor::SendPacket_WorldObject(int32_t kind, int32_t scene, int32_t room, int32_t actorId, int32_t index,
+                                    int32_t ix, int32_t iy, int32_t iz, int32_t a, int32_t b, int32_t c) {
     if (!IsSaveLoaded()) {
         return;
     }
@@ -77,7 +82,9 @@ void Anchor::SendPacket_WorldObject(int32_t kind, int32_t scene, int32_t actorId
     payload["targetTeamId"] = CVarGetString(CVAR_REMOTE_ANCHOR("TeamId"), "default");
     payload["kind"] = kind;
     payload["scene"] = scene;
+    payload["room"] = room;
     payload["actorId"] = actorId;
+    payload["index"] = index;
     payload["ix"] = ix;
     payload["iy"] = iy;
     payload["iz"] = iz;
@@ -98,7 +105,8 @@ void Anchor::HandlePacket_WorldObject(nlohmann::json payload) {
  * The device that owns a room (same election as the enemies) sends, about 5 times per second, where the room's moving or
  * spinning mechanisms are (platforms, lifts, fans, rollers, guillotines, spiked logs...). The other devices keep running
  * their own copy but are pulled to those places. Entries: [actorId, ix, iy, iz, x, y, z, rotX, rotY, rotZ, shapeX,
- * shapeY, shapeZ] where (ix, iy, iz) is where the mechanism spawned (its identity).
+ * shapeY, shapeZ, index] where (ix, iy, iz) is where the mechanism spawned and index its place in the room's actor list
+ * (together its identity).
  */
 void Anchor::SendPacket_WorldMotion(int32_t scene, int32_t room, const nlohmann::json& entries) {
     if (!IsSaveLoaded()) {

@@ -191,12 +191,13 @@ class Anchor : public Network {
     void SendPacket_ActorState(int32_t scene, int32_t room, const std::vector<CoopCore::StateEntry>& entries);
     void SendPacket_ActorDamage(const CoopCore::HitEvent& hit);
     void SendPacket_ActorDefeated(const CoopCore::KillEvent& kill);
-    void SendPacket_SceneryBreak(int32_t scene, int32_t room, int32_t actorId, int32_t x, int32_t y, int32_t z);
-    void SendPacket_WorldObject(int32_t kind, int32_t scene, int32_t actorId, int32_t ix, int32_t iy, int32_t iz,
-                                int32_t a, int32_t b, int32_t c);
+    void SendPacket_SceneryBreak(int32_t scene, int32_t room, int32_t actorId, int32_t index, int32_t x, int32_t y,
+                                 int32_t z);
+    void SendPacket_WorldObject(int32_t kind, int32_t scene, int32_t room, int32_t actorId, int32_t index, int32_t ix,
+                                int32_t iy, int32_t iz, int32_t a, int32_t b, int32_t c);
     void SendPacket_WorldMotion(int32_t scene, int32_t room, const nlohmann::json& entries);
     void SendPacket_BombSpawn(int32_t scene, int32_t actorId, int32_t x, int32_t y, int32_t z, int32_t rotY,
-                              int32_t speedX100, int32_t velYX100, int32_t timer);
+                              int32_t speedX100, int32_t velYX100, int32_t timer, uint32_t netId, bool move);
     void SendPacket_ClearTeamState(std::string teamId);
     void SendPacket_DamagePlayer(u32 clientId, u8 damageEffect, u8 damage);
     void SendPacket_EntranceDiscovered(u16 entranceIndex);

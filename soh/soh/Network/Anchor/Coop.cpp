@@ -1397,9 +1397,12 @@ struct GhostRequest {
     int16_t rotY = 0;
     float speed = 0, velY = 0;
     int16_t timer = 0;
+    uint32_t netId = 0; // network number of the bomb (the same on every device)
+    bool move = false;  // true = a partner picked this bomb up and threw it again: move our copy instead of spawning
 };
 
 struct TrackedBlock {
+    int32_t index = -1;
     int32_t ix = 0, iy = 0, iz = 0;
     int32_t lastX = 0, lastY = 0, lastZ = 0; // where it was when we last told / were told
     int64_t appliedSeq = 0;
@@ -1407,7 +1410,8 @@ struct TrackedBlock {
 
 // Moving / spinning mechanisms (platforms, lifts, fans, rollers, guillotines...): found by watching what moves.
 struct MotionTrack {
-    int32_t ix = 0, iy = 0, iz = 0; // where it spawned: identity
+    int32_t index = -1;
+    int32_t ix = 0, iy = 0, iz = 0; // where it spawned (and its index in the room's actor list): identity
     Vec3f prevPos = { 0, 0, 0 };
     Vec3s prevRot = { 0, 0, 0 };
     Vec3s prevShape = { 0, 0, 0 };
@@ -1423,6 +1427,7 @@ struct MotionNews {
 };
 
 struct TrackedTorch {
+    int32_t index = -1;
     int32_t ix = 0, iy = 0, iz = 0;
     int16_t lastTimer = 0;
     int64_t appliedSeq = 0;
@@ -1439,14 +1444,15 @@ constexpr float kSceneryFarDistance = 650.0f; // beyond this its collider is not
 SceneryMemory sSceneryDead(kSceneryMemoryMs, kMaxSceneryMemory);
 std::vector<PendingScenery> sSceneryPending;
 std::vector<GhostRequest> sGhostRequests;
-std::set<Actor*> sGhostBombs; // bombs we spawned for a partner: never announced back
+std::map<Actor*, uint32_t> sBombNet; // network number of every bomb we know (our own once announced, partners' copies)
+uint32_t sBombCounter = 0;
 std::map<Actor*, BombTrack> sBombs;
 ObjectNewsStore sObjectNews(kObjectMemoryMs, kMaxObjectNews);
 int sMotionPackets = 0;
 std::map<Actor*, TrackedBlock> sBlocks;
 std::map<Actor*, TrackedTorch> sTorches;
 std::map<Actor*, MotionTrack> sMotion;
-std::map<std::array<int32_t, 4>, MotionNews> sMotionNews; // (actor id, spawn x, y, z) -> where the owner has it
+std::map<std::array<int32_t, 5>, MotionNews> sMotionNews; // (actor id, index, spawn x, y, z) -> where the owner has it
 int sMotionTick = 0;
 constexpr int kMotionSendEveryFrames = 4;   // 5 packets per second
 constexpr int kMotionActiveFrames = 40;     // a mechanism that moved this recently is sent
@@ -1460,7 +1466,7 @@ void ResetWorldState() {
     sSceneryDead.Clear();
     sSceneryPending.clear();
     sGhostRequests.clear();
-    sGhostBombs.clear();
+    sBombNet.clear();
     sBombs.clear();
     sKusaIntact.clear();
     sObjectNews.Clear();
@@ -1504,6 +1510,7 @@ SceneryKey SceneryKeyOf(const Actor* actor) {
     key.x = static_cast<int32_t>(std::lround(actor->home.pos.x));
     key.y = static_cast<int32_t>(std::lround(actor->home.pos.y));
     key.z = static_cast<int32_t>(std::lround(actor->home.pos.z));
+    key.index = GetActorListIndex(actor);
     return key;
 }
 
@@ -1511,8 +1518,8 @@ bool SceneryIsDead(const SceneryKey& key) {
     return sSceneryDead.IsDead(key);
 }
 
-void SceneryMarkDead(const SceneryKey& key) {
-    sSceneryDead.Mark(key, NowMs());
+void SceneryMarkDead(const SceneryKey& key, int32_t room) {
+    sSceneryDead.Mark(key, NowMs(), room);
 }
 
 Actor* FindSceneryActor(const SceneryKey& key) {
@@ -1537,8 +1544,8 @@ void AnnounceScenery(const Actor* actor) {
     if (SceneryIsDead(key)) {
         return; // a partner's break being replayed here (or already announced)
     }
-    Anchor::Instance->SendPacket_SceneryBreak(key.scene, gPlayState->roomCtx.curRoom.num, key.actorId, key.x, key.y,
-                                              key.z);
+    Anchor::Instance->SendPacket_SceneryBreak(key.scene, gPlayState->roomCtx.curRoom.num, key.actorId, key.index,
+                                              key.x, key.y, key.z);
     sStats.sceneryOut++;
     CoopLog("sent scenery break actor=0x%X at (%d,%d,%d)", key.actorId, key.x, key.y, key.z);
 }
@@ -1563,22 +1570,29 @@ void TickGrassStumps() {
     sKusaIntact.swap(intact);
 }
 
-void SendBomb(const Actor* bomb, int32_t timer) {
+uint32_t NewBombNetId() {
+    return BombNetId(Anchor::Instance->ownClientId, ++sBombCounter);
+}
+
+void SendBomb(const Actor* bomb, int32_t timer, uint32_t netId, bool move) {
     Anchor::Instance->SendPacket_BombSpawn(
         gPlayState->sceneNum, bomb->id, static_cast<int32_t>(bomb->world.pos.x),
         static_cast<int32_t>(bomb->world.pos.y), static_cast<int32_t>(bomb->world.pos.z), bomb->world.rot.y,
-        static_cast<int32_t>(bomb->speedXZ * 100.0f), static_cast<int32_t>(bomb->velocity.y * 100.0f), timer);
+        static_cast<int32_t>(bomb->speedXZ * 100.0f), static_cast<int32_t>(bomb->velocity.y * 100.0f), timer, netId,
+        move);
     sStats.bombsOut++;
-    CoopLog("sent %s at (%d,%d,%d) fuse=%d", bomb->id == ACTOR_EN_BOM ? "bomb" : "bombchu",
-            static_cast<int>(bomb->world.pos.x), static_cast<int>(bomb->world.pos.y),
-            static_cast<int>(bomb->world.pos.z), static_cast<int>(timer));
+    CoopLog("sent %s #%X %s at (%d,%d,%d) fuse=%d", bomb->id == ACTOR_EN_BOM ? "bomb" : "bombchu",
+            static_cast<unsigned>(netId), move ? "thrown again" : "thrown", static_cast<int>(bomb->world.pos.x),
+            static_cast<int>(bomb->world.pos.y), static_cast<int>(bomb->world.pos.z), static_cast<int>(timer));
 }
 
-// Bombs our Link throws or places, and bombchus he launches. A bomb is announced the moment it leaves his hands.
+// Bombs our Link throws or places, and bombchus he launches. A bomb is announced every time it leaves his hands: the
+// first time the partners get a copy (with a network number), the next times their copy is moved to where he threw it.
+// This also covers a partner's bomb that our Link picks up and throws: it has a network number from the start.
 void TickBombs() {
     Player* player = GET_PLAYER(gPlayState);
     std::map<Actor*, BombTrack> next;
-    std::set<Actor*> ghostsSeen;
+    std::map<Actor*, uint32_t> nextNet;
     const bool inBowlingAlley = gPlayState->sceneNum == SCENE_BOMBCHU_BOWLING_ALLEY;
 
     for (Actor* actor = gPlayState->actorCtx.actorLists[ACTORCAT_EXPLOSIVE].head; actor != nullptr;
@@ -1586,9 +1600,11 @@ void TickBombs() {
         if (actor->update == nullptr) {
             continue;
         }
-        if (sGhostBombs.count(actor) != 0) {
-            ghostsSeen.insert(actor);
-            continue;
+        uint32_t net = 0;
+        auto netIt = sBombNet.find(actor);
+        if (netIt != sBombNet.end()) {
+            net = netIt->second;
+            nextNet[actor] = net;
         }
 
         if (actor->id == ACTOR_EN_BOM && actor->params == BOMB_BODY) {
@@ -1596,11 +1612,18 @@ void TickBombs() {
             auto it = sBombs.find(actor);
             if (it != sBombs.end()) {
                 tracked = it->second;
+            } else {
+                tracked.announced = net != 0; // a partner's copy: the partners already know this bomb
             }
             const bool held = player != nullptr && actor->parent == &player->actor;
             const int32_t timer = reinterpret_cast<EnBom*>(actor)->timer;
             if (BombObserve(tracked, held, timer)) {
-                SendBomb(actor, timer);
+                if (net == 0) {
+                    net = NewBombNetId();
+                    nextNet[actor] = net;
+                }
+                SendBomb(actor, timer, net, tracked.announced);
+                tracked.announced = true;
             }
             next[actor] = tracked;
         } else if (actor->id == ACTOR_EN_BOM_CHU) {
@@ -1608,10 +1631,12 @@ void TickBombs() {
             auto it = sBombs.find(actor);
             if (it != sBombs.end()) {
                 tracked = it->second;
-            } else if (!inBowlingAlley && player != nullptr && actor->init == nullptr &&
+            } else if (net == 0 && !inBowlingAlley && player != nullptr && actor->init == nullptr &&
                        Math_Vec3f_DistXZ(&actor->world.pos, &player->actor.world.pos) < 120.0f) {
                 // first time we see it, next to our Link: he just launched it
-                SendBomb(actor, 0);
+                net = NewBombNetId();
+                nextNet[actor] = net;
+                SendBomb(actor, 0, net, false);
             }
             tracked.announced = true;
             next[actor] = tracked;
@@ -1619,11 +1644,11 @@ void TickBombs() {
     }
 
     sBombs.swap(next);
-    sGhostBombs.swap(ghostsSeen);
+    sBombNet.swap(nextNet);
 }
 
-const ObjectNews* LatestNews(int32_t kind, int32_t ix, int32_t iy, int32_t iz) {
-    return sObjectNews.Latest(kind, gPlayState->sceneNum, ix, iy, iz);
+const ObjectNews* LatestNews(int32_t kind, int32_t ix, int32_t iy, int32_t iz, int32_t index) {
+    return sObjectNews.Latest(kind, gPlayState->sceneNum, ix, iy, iz, index);
 }
 
 // Push blocks: a block that stopped somewhere new is announced (its final place, not the push); news from a partner is
@@ -1644,6 +1669,7 @@ void TickPushBlocks() {
         if (it != sBlocks.end()) {
             tracked = it->second;
         } else {
+            tracked.index = GetActorListIndex(actor);
             tracked.ix = static_cast<int32_t>(std::lround(actor->home.pos.x));
             tracked.iy = static_cast<int32_t>(std::lround(actor->home.pos.y));
             tracked.iz = static_cast<int32_t>(std::lround(actor->home.pos.z));
@@ -1655,7 +1681,7 @@ void TickPushBlocks() {
         const bool moving = (block->stateFlags & (PUSHBLOCK_PUSH | PUSHBLOCK_SETUP_PUSH | PUSHBLOCK_FALL |
                                                   PUSHBLOCK_SETUP_FALL | PUSHBLOCK_MOVE_UNDER)) != 0;
         if (!moving) {
-            const ObjectNews* news = LatestNews(0, tracked.ix, tracked.iy, tracked.iz);
+            const ObjectNews* news = LatestNews(0, tracked.ix, tracked.iy, tracked.iz, tracked.index);
             if (news != nullptr && news->seq > tracked.appliedSeq) {
                 tracked.appliedSeq = news->seq;
                 if (std::abs(news->a - curX) > kBlockMoveEpsilon || std::abs(news->b - curY) > kBlockMoveEpsilon ||
@@ -1678,8 +1704,9 @@ void TickPushBlocks() {
                 tracked.lastX = curX;
                 tracked.lastY = curY;
                 tracked.lastZ = curZ;
-                Anchor::Instance->SendPacket_WorldObject(0, gPlayState->sceneNum, actor->id, tracked.ix, tracked.iy,
-                                                         tracked.iz, curX, curY, curZ);
+                Anchor::Instance->SendPacket_WorldObject(0, gPlayState->sceneNum, gPlayState->roomCtx.curRoom.num,
+                                                         actor->id, tracked.index, tracked.ix, tracked.iy, tracked.iz,
+                                                         curX, curY, curZ);
                 sStats.objectsOut++;
                 CoopLog("sent push block (%d,%d,%d) now at (%d,%d,%d)", tracked.ix, tracked.iy, tracked.iz, curX,
                         curY, curZ);
@@ -1705,13 +1732,14 @@ void TickTorches() {
         if (it != sTorches.end()) {
             tracked = it->second;
         } else {
+            tracked.index = GetActorListIndex(actor);
             tracked.ix = static_cast<int32_t>(std::lround(actor->home.pos.x));
             tracked.iy = static_cast<int32_t>(std::lround(actor->home.pos.y));
             tracked.iz = static_cast<int32_t>(std::lround(actor->home.pos.z));
             tracked.lastTimer = torch->litTimer; // as it is born (lit for good by a flag, or dark)
         }
 
-        const ObjectNews* news = LatestNews(1, tracked.ix, tracked.iy, tracked.iz);
+        const ObjectNews* news = LatestNews(1, tracked.ix, tracked.iy, tracked.iz, tracked.index);
         if (news != nullptr && news->seq > tracked.appliedSeq) {
             tracked.appliedSeq = news->seq;
             if (torch->litTimer == 0) {
@@ -1723,8 +1751,9 @@ void TickTorches() {
                 }
             }
         } else if (tracked.lastTimer == 0 && torch->litTimer != 0) {
-            Anchor::Instance->SendPacket_WorldObject(1, gPlayState->sceneNum, actor->id, tracked.ix, tracked.iy,
-                                                     tracked.iz, torch->litTimer, 0, 0);
+            Anchor::Instance->SendPacket_WorldObject(1, gPlayState->sceneNum, gPlayState->roomCtx.curRoom.num, actor->id,
+                                                     tracked.index, tracked.ix, tracked.iy, tracked.iz,
+                                                     torch->litTimer, 0, 0);
             sStats.objectsOut++;
             CoopLog("sent torch (%d,%d,%d) lit (timer %d)", tracked.ix, tracked.iy, tracked.iz,
                     static_cast<int>(torch->litTimer));
@@ -1802,13 +1831,14 @@ void TickMotion() {
                     track.movedFrame = frame;
                 }
             } else {
+                track.index = GetActorListIndex(actor);
                 track.ix = static_cast<int32_t>(std::lround(actor->home.pos.x));
                 track.iy = static_cast<int32_t>(std::lround(actor->home.pos.y));
                 track.iz = static_cast<int32_t>(std::lround(actor->home.pos.z));
             }
 
             if (follower) {
-                auto news = sMotionNews.find({ actor->id, track.ix, track.iy, track.iz });
+                auto news = sMotionNews.find({ actor->id, track.index, track.ix, track.iy, track.iz });
                 if (news != sMotionNews.end() && news->second.frame > track.appliedFrame) {
                     const MotionNews& n = news->second;
                     track.appliedFrame = n.frame;
@@ -1841,7 +1871,7 @@ void TickMotion() {
                 entries.push_back(nlohmann::json::array(
                     { actor->id, track.ix, track.iy, track.iz, Json::Round1(actor->world.pos.x), Json::Round1(actor->world.pos.y),
                       Json::Round1(actor->world.pos.z), actor->world.rot.x, actor->world.rot.y, actor->world.rot.z,
-                      actor->shape.rot.x, actor->shape.rot.y, actor->shape.rot.z }));
+                      actor->shape.rot.x, actor->shape.rot.y, actor->shape.rot.z, track.index }));
             }
 
             track.prevPos = actor->world.pos;
@@ -1888,7 +1918,7 @@ void TickWorld() {
     if (!WorldSyncActive()) {
         sSceneryPending.clear();
         sGhostRequests.clear();
-        sGhostBombs.clear();
+        sBombNet.clear();
         sBombs.clear();
         sKusaIntact.clear();
         sBlocks.clear();
@@ -1899,6 +1929,19 @@ void TickWorld() {
     }
     sSceneryDead.Expire(NowMs());
     sObjectNews.Expire(NowMs());
+    if ((gPlayState->gameplayFrames % 20) == 0) {
+        // What the partners broke / moved belongs to its room: when nobody is in the room any more, it starts over (as in
+        // the game), so a block or a pot is never "remembered" into a room that has been reset.
+        RoomSet occupied;
+        occupied.insert({ gPlayState->sceneNum, gPlayState->roomCtx.curRoom.num });
+        for (const auto& [id, client] : Anchor::Instance->clients) {
+            if (!client.self && client.online && client.isSaveLoaded) {
+                occupied.insert({ client.sceneNum, client.curRoomNum });
+            }
+        }
+        sSceneryDead.PurgeUnoccupied(NowMs(), occupied);
+        sObjectNews.PurgeUnoccupied(NowMs(), occupied);
+    }
     TickGrassStumps();
     TickBombs();
     TickPushBlocks();
@@ -1935,12 +1978,40 @@ void ProcessWorldStage0() {
     }
 
     for (const GhostRequest& req : sGhostRequests) {
+        Actor* known = nullptr;
+        for (const auto& [bomb, net] : sBombNet) {
+            if (net == req.netId && bomb->update != nullptr) {
+                known = bomb;
+                break;
+            }
+        }
+        if (req.move) {
+            // A partner picked up a bomb (ours, or the copy of somebody else's) and threw it again: our copy of that bomb
+            // goes where they threw it. Not while our own Link is carrying it.
+            Player* player = GET_PLAYER(gPlayState);
+            if (known != nullptr && known->parent == nullptr && (player == nullptr || known->parent != &player->actor) &&
+                known->id == req.actorId && known->params == BOMB_BODY) {
+                known->world.pos.x = req.x;
+                known->world.pos.y = req.y;
+                known->world.pos.z = req.z;
+                known->speedXZ = req.speed;
+                known->velocity.y = req.velY;
+                known->world.rot.y = req.rotY;
+                known->shape.rot.y = req.rotY;
+                reinterpret_cast<EnBom*>(known)->timer = req.timer;
+                CoopLog("bomb #%X moved: a partner threw it again", static_cast<unsigned>(req.netId));
+            }
+            continue;
+        }
+        if (known != nullptr) {
+            continue; // we already have this bomb (the packet came twice)
+        }
         Actor* spawned =
             Actor_Spawn(&gPlayState->actorCtx, gPlayState, req.actorId, req.x, req.y, req.z, 0, req.rotY, 0, 0);
         if (spawned == nullptr) {
             continue;
         }
-        sGhostBombs.insert(spawned);
+        sBombNet[spawned] = req.netId;
         spawned->speedXZ = req.speed;
         spawned->velocity.y = req.velY;
         spawned->world.rot.y = req.rotY;
@@ -2031,7 +2102,7 @@ void OnWorldSceneInit() {
     std::lock_guard<std::recursive_mutex> lock(sMutex);
     sSceneryPending.clear();
     sGhostRequests.clear();
-    sGhostBombs.clear();
+    sBombNet.clear();
     sBombs.clear();
     sKusaIntact.clear();
     sBlocks.clear();
@@ -2041,8 +2112,9 @@ void OnWorldSceneInit() {
 }
 
 void HandleRemoteScenery(const nlohmann::json& payload) {
-    int64_t scene, actorId, x, y, z;
+    int64_t scene, room, actorId, index, x, y, z;
     if (!payload.is_object() || !Json::GetInt(payload, "scene", 0, 0x7FFF, scene) ||
+        !Json::GetInt(payload, "room", -1, 127, room) || !Json::GetInt(payload, "index", -1, 0x7FFF, index) ||
         !Json::GetInt(payload, "actorId", 0, 0x7FFF, actorId) || !Json::GetInt(payload, "x", -32768, 32767, x) ||
         !Json::GetInt(payload, "y", -32768, 32767, y) || !Json::GetInt(payload, "z", -32768, 32767, z) ||
         !IsSceneryId(static_cast<int32_t>(actorId))) {
@@ -2064,13 +2136,14 @@ void HandleRemoteScenery(const nlohmann::json& payload) {
     SceneryKey key;
     key.scene = static_cast<int32_t>(scene);
     key.actorId = static_cast<int32_t>(actorId);
+    key.index = static_cast<int32_t>(index);
     key.x = static_cast<int32_t>(x);
     key.y = static_cast<int32_t>(y);
     key.z = static_cast<int32_t>(z);
     if (SceneryIsDead(key)) {
         return;
     }
-    SceneryMarkDead(key);
+    SceneryMarkDead(key, static_cast<int32_t>(room));
     if (key.scene == gPlayState->sceneNum && FindSceneryActor(key) != nullptr) {
         if (sSceneryPending.size() < 256) {
             sSceneryPending.push_back({ key, 0 });
@@ -2084,9 +2157,10 @@ void HandleRemoteScenery(const nlohmann::json& payload) {
 }
 
 void HandleRemoteObject(const nlohmann::json& payload) {
-    int64_t kind, scene, actorId, ix, iy, iz, a, b, c;
+    int64_t kind, scene, room, actorId, index, ix, iy, iz, a, b, c;
     if (!payload.is_object() || !Json::GetInt(payload, "kind", 0, 1, kind) ||
-        !Json::GetInt(payload, "scene", 0, 0x7FFF, scene) || !Json::GetInt(payload, "actorId", 0, 0x7FFF, actorId) ||
+        !Json::GetInt(payload, "scene", 0, 0x7FFF, scene) || !Json::GetInt(payload, "room", -1, 127, room) ||
+        !Json::GetInt(payload, "index", -1, 0x7FFF, index) || !Json::GetInt(payload, "actorId", 0, 0x7FFF, actorId) ||
         !Json::GetInt(payload, "ix", -32768, 32767, ix) || !Json::GetInt(payload, "iy", -32768, 32767, iy) ||
         !Json::GetInt(payload, "iz", -32768, 32767, iz) || !Json::GetInt(payload, "a", -32768, 32767, a) ||
         !Json::GetInt(payload, "b", -32768, 32767, b) || !Json::GetInt(payload, "c", -32768, 32767, c) ||
@@ -2107,6 +2181,8 @@ void HandleRemoteObject(const nlohmann::json& payload) {
     ObjectNews news;
     news.kind = static_cast<int32_t>(kind);
     news.scene = static_cast<int32_t>(scene);
+    news.room = static_cast<int32_t>(room);
+    news.index = static_cast<int32_t>(index);
     news.ix = static_cast<int32_t>(ix);
     news.iy = static_cast<int32_t>(iy);
     news.iz = static_cast<int32_t>(iz);
@@ -2150,12 +2226,12 @@ void HandleRemoteMotion(const nlohmann::json& payload) {
     }
     const int64_t frame = static_cast<int64_t>(gPlayState->gameplayFrames);
     for (const auto& item : *list) {
-        if (!item.is_array() || item.size() != 13) {
+        if (!item.is_array() || item.size() != 14) {
             sStats.badPackets++;
             return;
         }
-        double v[13];
-        for (size_t i = 0; i < 13; i++) {
+        double v[14];
+        for (size_t i = 0; i < 14; i++) {
             if (!item[i].is_number()) {
                 sStats.badPackets++;
                 return;
@@ -2165,8 +2241,9 @@ void HandleRemoteMotion(const nlohmann::json& payload) {
         if (v[0] < 0 || v[0] > 0x7FFF) {
             continue;
         }
-        std::array<int32_t, 4> key = { static_cast<int32_t>(v[0]), static_cast<int32_t>(v[1]),
-                                       static_cast<int32_t>(v[2]), static_cast<int32_t>(v[3]) };
+        std::array<int32_t, 5> key = { static_cast<int32_t>(v[0]), static_cast<int32_t>(v[13]),
+                                       static_cast<int32_t>(v[1]), static_cast<int32_t>(v[2]),
+                                       static_cast<int32_t>(v[3]) };
         MotionNews& n = sMotionNews[key];
         n.x = static_cast<float>(v[4]);
         n.y = static_cast<float>(v[5]);
@@ -2181,8 +2258,9 @@ void HandleRemoteMotion(const nlohmann::json& payload) {
 }
 
 void HandleRemoteBomb(const nlohmann::json& payload) {
-    int64_t scene, actorId, x, y, z, rotY, speed, velY, timer;
+    int64_t scene, actorId, x, y, z, rotY, speed, velY, timer, netId, move;
     if (!payload.is_object() || !Json::GetInt(payload, "scene", 0, 0x7FFF, scene) ||
+        !Json::GetInt(payload, "netId", 1, 0x7FFFFFFF, netId) || !Json::GetInt(payload, "move", 0, 1, move) ||
         !Json::GetInt(payload, "actorId", 0, 0x7FFF, actorId) || !Json::GetInt(payload, "x", -32768, 32767, x) ||
         !Json::GetInt(payload, "y", -32768, 32767, y) || !Json::GetInt(payload, "z", -32768, 32767, z) ||
         !Json::GetInt(payload, "rotY", -32768, 32767, rotY) ||
@@ -2214,9 +2292,12 @@ void HandleRemoteBomb(const nlohmann::json& payload) {
     req.speed = static_cast<float>(speed) / 100.0f;
     req.velY = static_cast<float>(velY) / 100.0f;
     req.timer = static_cast<int16_t>(GhostBombFuse(static_cast<int32_t>(timer))); // a few frames went by on the way
+    req.netId = static_cast<uint32_t>(netId);
+    req.move = move != 0;
     sGhostRequests.push_back(req);
-    CoopLog("recv %s at (%d,%d,%d) fuse=%d -> spawning it here", actorId == ACTOR_EN_BOM ? "bomb" : "bombchu",
-            static_cast<int>(x), static_cast<int>(y), static_cast<int>(z), static_cast<int>(timer));
+    CoopLog("recv %s #%X at (%d,%d,%d) fuse=%d -> %s", actorId == ACTOR_EN_BOM ? "bomb" : "bombchu",
+            static_cast<unsigned>(netId), static_cast<int>(x), static_cast<int>(y), static_cast<int>(z),
+            static_cast<int>(timer), move != 0 ? "moving our copy" : "spawning it here");
 }
 
 // MARK: - Frame processing
