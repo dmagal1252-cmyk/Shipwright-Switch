@@ -47,6 +47,8 @@ void OnActorUpdated(void* actor);
 void OnLocalHealthChange(int16_t amount);
 void OnWorldActorKilled(void* actor);  // Actor_Kill: scenery (grass, pots, rocks, crates) that broke by itself
 void OnWorldActorSpawned(void* actor); // an actor was spawned: scenery that the team already broke does not come back
+void OnWorldShouldActorUpdate(void* actor, bool* should); // mechanisms: keep in phase with the owner's
+bool ShareWorldEnabled(); // the shared world (scenery, bombs, mechanisms, water level, elevator) is on
 void OnWorldSceneInit();               // a scene is loading: forget which room the world bookkeeping refers to
 void HandleRemoteScenery(const nlohmann::json& payload);
 void HandleRemoteBomb(const nlohmann::json& payload);

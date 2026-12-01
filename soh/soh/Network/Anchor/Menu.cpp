@@ -237,6 +237,21 @@ void AnchorMainMenu(WidgetInfo& info) {
                                 .Tooltip("Grass, pots, rocks and crates you break break for your teammates too, and "
                                          "bombs and bombchus you throw or place appear (and explode, breaking walls "
                                          "and enemies) on their screens. Needs a co-op build on every device."));
+    UIWidgets::CVarCheckbox("Keep Mechanisms in Phase", CVAR_REMOTE_ANCHOR("Coop.PhaseLock"),
+                            UIWidgets::CheckboxOptions()
+                                .Color(THEME_COLOR)
+                                .DefaultValue(true)
+                                .Tooltip("Platforms, fans, rollers and guillotines that move on their own are kept at the "
+                                         "same point of their cycle as the room owner's: yours is sped up when it is "
+                                         "behind and held back when it is ahead. Turn it off if a mechanism misbehaves."));
+    UIWidgets::CVarCheckbox("Adopt the Host's World When Joining", CVAR_REMOTE_ANCHOR("Coop.AdoptHostWorld"),
+                            UIWidgets::CheckboxOptions()
+                                .Color(THEME_COLOR)
+                                .DefaultValue(true)
+                                .Tooltip("When someone else hosts the room, your save takes the host's world: walls "
+                                         "already broken, chests opened, switches and quests. Flags your save had that "
+                                         "the host's does not are replaced (a backup is made first and the number is "
+                                         "shown). Off: flags are only added, never removed."));
     UIWidgets::CVarCheckbox("Enemies Target Both Players (experimental)", CVAR_REMOTE_ANCHOR("Coop.EnemiesTargetBoth"),
                             UIWidgets::CheckboxOptions()
                                 .Color(THEME_COLOR)
@@ -281,8 +296,9 @@ void AnchorMainMenu(WidgetInfo& info) {
         ImGui::Text("Bombs: thrown here %u, partners' bombs spawned here %u", coopStats.bombsOut, coopStats.bombsIn);
         ImGui::Text("Push blocks / torches: announced here %u, reported by partners %u", coopStats.objectsOut,
                     coopStats.objectsIn);
-        ImGui::Text("Moving mechanisms: packets sent %u, received %u, pulled into place %u (%u were far off)",
-                    coopStats.motionSent, coopStats.motionReceived, coopStats.motionSnaps, coopStats.motionBigSnaps);
+        ImGui::Text("Moving mechanisms: packets sent %u, received %u, pulled into place %u (%u were far off), phase fixed %u",
+                    coopStats.motionSent, coopStats.motionReceived, coopStats.motionSnaps, coopStats.motionBigSnaps,
+                    coopStats.motionPhaseFixes);
         ImGui::Text("Removed on spawn %u, target swaps %u, bad packets %u", coopStats.presetDead, coopStats.targetSwaps,
                     coopStats.badPackets);
         {

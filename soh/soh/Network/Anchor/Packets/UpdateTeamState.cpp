@@ -137,7 +137,7 @@ void Anchor::HandlePacket_UpdateTeamState(nlohmann::json payload) {
 
     // The host's save is the world of the team: the host never takes a state from the server (it could be an old one),
     // and a guest takes the host's world as it is (see "adoptHostWorld" below)
-    const bool adoptHostWorld = IsWorldGuest();
+    const bool adoptHostWorld = IsWorldGuest() && CVarGetInteger(CVAR_REMOTE_ANCHOR("Coop.AdoptHostWorld"), 1) != 0;
     if (payload.contains("state") && !payload["state"].empty() && !IsWorldHost()) {
         SaveContext loadedData = payload["state"].get<SaveContext>();
 
@@ -153,14 +153,14 @@ void Anchor::HandlePacket_UpdateTeamState(nlohmann::json payload) {
         gSaveContext.ship.quest = loadedData.ship.quest;
 
         for (int i = 0; i < 124; i++) {
-            if (i == SCENE_WATER_TEMPLE) {
+            if (i == SCENE_WATER_TEMPLE && !Coop::ShareWorldEnabled()) {
                 // Keep water temple water level flags
                 u32 mask = (1 << 0x1C) | (1 << 0x1D) | (1 << 0x1E);
                 loadedData.sceneFlags[i].swch =
                     (loadedData.sceneFlags[i].swch & ~mask) | (gSaveContext.sceneFlags[i].swch & mask);
             }
 
-            if (i == SCENE_FOREST_TEMPLE) {
+            if (i == SCENE_FOREST_TEMPLE && !Coop::ShareWorldEnabled()) {
                 // Keep forest temple elevator flag
                 u32 mask = (1 << 0x1B);
                 loadedData.sceneFlags[i].swch =
@@ -181,6 +181,17 @@ void Anchor::HandlePacket_UpdateTeamState(nlohmann::json payload) {
                 gPlayState->actorCtx.flags.clear = loadedData.sceneFlags[i].clear;
                 gPlayState->actorCtx.flags.collect = loadedData.sceneFlags[i].collect;
             }
+        }
+
+        int droppedFlags = 0;
+        if (adoptHostWorld) {
+            droppedFlags = CoopCore::CountDroppedFlags(gSaveContext.eventChkInf, loadedData.eventChkInf, 14) +
+                           CoopCore::CountDroppedFlags(gSaveContext.itemGetInf, loadedData.itemGetInf, 4) +
+                           CoopCore::CountDroppedFlags(gSaveContext.infTable, loadedData.infTable, 29) +
+                           CoopCore::CountDroppedFlags32(reinterpret_cast<const int32_t*>(gSaveContext.gsFlags),
+                                                         reinterpret_cast<const int32_t*>(loadedData.gsFlags), 6);
+            SPDLOG_INFO("[Coop] adopting the host's world: {} flag(s) of this save are not in the host's and are replaced",
+                        droppedFlags);
         }
 
         // Guests of an online host take the host's flags exactly (a flag the host does not have is dropped: otherwise the
@@ -317,7 +328,10 @@ void Anchor::HandlePacket_UpdateTeamState(nlohmann::json payload) {
         }
 
         Notification::Emit({
-            .message = adoptHostWorld ? "Entered the host's world (save updated from the host)" : "Save updated from team",
+            .message = adoptHostWorld ? (droppedFlags > 0 ? "Entered the host's world (" + std::to_string(droppedFlags) +
+                                                                " flag(s) of your save were replaced; backup in Save/backup-coop)"
+                                                          : std::string("Entered the host's world"))
+                                      : std::string("Save updated from team"),
         });
     }
 

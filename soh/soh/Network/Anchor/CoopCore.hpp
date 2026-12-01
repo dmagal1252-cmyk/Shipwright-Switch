@@ -7,6 +7,7 @@
 // colliders or the Anchor connection lives in Coop.cpp.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -68,6 +69,9 @@ struct HitEvent {
     uint8_t damage = 0;
     uint32_t fromClientId = 0;
     int ttl = kHitTtlFrames;
+    // An enemy created while playing has no index in the room's actor list: it is told apart by its id and where it is.
+    bool byPos = false;
+    int32_t px = 0, py = 0, pz = 0;
 };
 
 // "This enemy was defeated on the sender's device": make the local copy die too.
@@ -76,6 +80,8 @@ struct KillEvent {
     bool isBoss = false;
     uint32_t fromClientId = 0;
     int frames = 0; // frames spent trying so far
+    bool byPos = false; // see HitEvent
+    int32_t px = 0, py = 0, pz = 0;
 };
 
 // MARK: - Counters and event log (shown in the Anchor menu to diagnose from the device itself)
@@ -123,6 +129,7 @@ struct Stats {
     uint32_t motionReceived = 0;  // WORLD_MOTION packets received
     uint32_t motionSnaps = 0;     // mechanisms pulled to the owner's place
     uint32_t motionBigSnaps = 0;  // ... of which were more than 12 units off (out of phase)
+    uint32_t motionPhaseFixes = 0; // times a mechanism's phase was corrected (sped up or held back)
     uint32_t badPackets = 0;
 };
 
@@ -188,8 +195,44 @@ inline bool KeyFromJson(const nlohmann::json& j, ActorKey& k) {
     return true;
 }
 
+// Events about an enemy without an index (created while playing): index -1 plus where the enemy was.
+inline void PosToJson(bool byPos, int32_t px, int32_t py, int32_t pz, nlohmann::json& j) {
+    if (byPos) {
+        j["index"] = -1;
+        j["px"] = px;
+        j["py"] = py;
+        j["pz"] = pz;
+    }
+}
+
+inline bool EventKeyFromJson(const nlohmann::json& j, ActorKey& k, bool& byPos, int32_t& px, int32_t& py, int32_t& pz) {
+    byPos = false;
+    int64_t scene, room, actorId, index;
+    if (!j.is_object() || !GetInt(j, "scene", 0, 0x7FFF, scene) || !GetInt(j, "room", 0, 127, room) ||
+        !GetInt(j, "actorId", 0, 0x7FFF, actorId) || !GetInt(j, "index", -1, 0x7FFF, index)) {
+        return false;
+    }
+    if (index < 0) {
+        int64_t x, y, z;
+        if (!GetInt(j, "px", -32768, 32767, x) || !GetInt(j, "py", -32768, 32767, y) ||
+            !GetInt(j, "pz", -32768, 32767, z)) {
+            return false; // no index and no place: nothing to find it by
+        }
+        byPos = true;
+        px = static_cast<int32_t>(x);
+        py = static_cast<int32_t>(y);
+        pz = static_cast<int32_t>(z);
+    }
+    k.scene = static_cast<int32_t>(scene);
+    k.room = static_cast<int32_t>(room);
+    k.actorId = static_cast<int32_t>(actorId);
+    k.index = static_cast<int32_t>(index);
+    return true;
+}
+
 inline void HitToJson(const HitEvent& h, nlohmann::json& j) {
     KeyToJson(h.key, j);
+    PosToJson(h.byPos, h.px, h.py, h.pz, j);
     j["col"] = h.col;
     j["elem"] = h.elem;
     j["dmgFlags"] = h.dmgFlags;
@@ -199,7 +242,7 @@ inline void HitToJson(const HitEvent& h, nlohmann::json& j) {
 
 inline bool HitFromJson(const nlohmann::json& j, HitEvent& h) {
     int64_t col, elem, dmgFlags, effect, damage;
-    if (!KeyFromJson(j, h.key) || !GetInt(j, "col", 0, 63, col) || !GetInt(j, "elem", 0, 255, elem) ||
+    if (!EventKeyFromJson(j, h.key, h.byPos, h.px, h.py, h.pz) || !GetInt(j, "col", 0, 63, col) || !GetInt(j, "elem", 0, 255, elem) ||
         !GetInt(j, "dmgFlags", 0, 0xFFFFFFFFLL, dmgFlags) || !GetInt(j, "effect", 0, 255, effect) ||
         !GetInt(j, "damage", 0, 255, damage)) {
         return false;
@@ -215,11 +258,12 @@ inline bool HitFromJson(const nlohmann::json& j, HitEvent& h) {
 
 inline void KillToJson(const KillEvent& k, nlohmann::json& j) {
     KeyToJson(k.key, j);
+    PosToJson(k.byPos, k.px, k.py, k.pz, j);
     j["boss"] = k.isBoss;
 }
 
 inline bool KillFromJson(const nlohmann::json& j, KillEvent& k) {
-    if (!KeyFromJson(j, k.key)) {
+    if (!EventKeyFromJson(j, k.key, k.byPos, k.px, k.py, k.pz)) {
         return false;
     }
     auto it = j.find("boss");
@@ -1145,16 +1189,23 @@ struct BombTrack {
 
 constexpr int32_t kMinAnnouncedFuse = 8; // a bomb about to blow up would only be a flash for the partner
 
-inline bool BombObserve(BombTrack& track, bool heldByUs, int32_t fuseLeft) {
+enum class BombEvent {
+    None,
+    Grabbed,  // our Link just picked it up (the partners' copies must follow his hand)
+    Released, // our Link just let go of it (announce it: new copy, or move theirs)
+};
+
+inline BombEvent BombObserve(BombTrack& track, bool heldByUs, int32_t fuseLeft) {
     if (heldByUs) {
+        const bool grabbed = !track.heldByUs;
         track.heldByUs = true;
-        return false;
+        return grabbed ? BombEvent::Grabbed : BombEvent::None;
     }
     if (track.heldByUs) {
         track.heldByUs = false;
-        return fuseLeft >= kMinAnnouncedFuse;
+        return fuseLeft >= kMinAnnouncedFuse ? BombEvent::Released : BombEvent::None;
     }
-    return false;
+    return BombEvent::None;
 }
 
 // Network number of a bomb: the same on every device, made of the creator's client id and a counter. Never 0.
@@ -1168,8 +1219,8 @@ inline int32_t GhostBombFuse(int32_t fuseWhenThrown) {
 }
 
 // Mechanisms (platforms, fans, guillotines...) are not synced in the scenes where the game wants them local.
-inline bool MotionSceneIsLocal(int32_t scene, int32_t waterTemple, int32_t collapseExterior, int32_t collapseInterior) {
-    return scene == waterTemple || scene == collapseExterior || scene == collapseInterior;
+inline bool MotionSceneIsLocal(int32_t scene, int32_t collapseExterior, int32_t collapseInterior) {
+    return scene == collapseExterior || scene == collapseInterior;
 }
 
 // Which mechanisms the owner sends in a packet: the ones that moved lately, and (every `idleEvery` packets) the ones that
@@ -1184,4 +1235,130 @@ inline bool SendMechanism(int64_t frame, int64_t movedFrame, int activeFrames, i
     return idleEvery > 0 && (packetNumber % idleEvery) == 0;
 }
 
+// MARK: - Enemies created while playing, mechanisms' phase, held bombs, adopted flags
+
+// Index of the point nearest to (x, y, z) that is within `radius`, or -1.
+inline int NearestWithin(const std::vector<std::array<int32_t, 3>>& points, int32_t x, int32_t y, int32_t z,
+                         int32_t radius) {
+    int best = -1;
+    int64_t bestSq = -1;
+    const int64_t limit = static_cast<int64_t>(radius) * radius;
+    for (size_t i = 0; i < points.size(); i++) {
+        const int64_t dx = points[i][0] - x, dy = points[i][1] - y, dz = points[i][2] - z;
+        const int64_t sq = dx * dx + dy * dy + dz * dz;
+        if (sq <= limit && (best < 0 || sq < bestSq)) {
+            best = static_cast<int>(i);
+            bestSq = sq;
+        }
+    }
+    return best;
+}
+
+constexpr int32_t kRuntimeEnemyRadius = 120; // enemies created while playing drift between devices: look this far
+
+// Defeats of enemies created while playing (they have no key): remembered briefly so the copy we remove is not announced
+// back, and so a defeat is not applied twice.
+class RuntimeDeadMemory {
+  public:
+    RuntimeDeadMemory(int64_t keepMs, size_t capacity) : keepMs(keepMs), capacity(capacity) {}
+
+    bool IsDead(int32_t actorId, int32_t x, int32_t y, int32_t z, int32_t radius = kRuntimeEnemyRadius) const {
+        for (const Entry& e : entries) {
+            if (e.actorId != actorId) {
+                continue;
+            }
+            const int64_t dx = e.x - x, dy = e.y - y, dz = e.z - z;
+            if (dx * dx + dy * dy + dz * dz <= static_cast<int64_t>(radius) * radius) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void Mark(int32_t actorId, int32_t x, int32_t y, int32_t z, int64_t nowMs) {
+        if (entries.size() >= capacity) {
+            entries.erase(entries.begin());
+        }
+        entries.push_back({ actorId, x, y, z, nowMs });
+    }
+
+    void Expire(int64_t nowMs) {
+        entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                     [&](const Entry& e) { return nowMs - e.sinceMs > keepMs; }),
+                      entries.end());
+    }
+
+    void Clear() {
+        entries.clear();
+    }
+    size_t Size() const {
+        return entries.size();
+    }
+
+  private:
+    struct Entry {
+        int32_t actorId, x, y, z;
+        int64_t sinceMs;
+    };
+    int64_t keepMs;
+    size_t capacity;
+    std::vector<Entry> entries;
+};
+
+// Keeping a mechanism in phase with the owner's copy. Both count the updates the mechanism has had (its "age"). The owner
+// says how old its copy is; ours should be about the same (plus the updates that went by while the news travelled): if it
+// is behind we run the missing updates, if it is ahead we hold it back for a few frames. Only done for mechanisms that
+// the owner sees moving (an idle one may simply not be updating over there).
+struct PhasePlan {
+    int extra = 0; // updates to run on top of the normal one
+    int skip = 0;  // normal updates to skip
+};
+
+constexpr int kPhaseLatencyUpdates = 3;
+constexpr int kPhaseTolerance = 3;
+constexpr int kPhaseMaxStep = 30;
+
+inline PhasePlan PlanPhase(int64_t ownerAge, int64_t localAge, int latency = kPhaseLatencyUpdates,
+                           int tolerance = kPhaseTolerance, int maxStep = kPhaseMaxStep) {
+    PhasePlan plan;
+    const int64_t diff = ownerAge + latency - localAge;
+    if (diff > tolerance) {
+        plan.extra = static_cast<int>(diff < maxStep ? diff : maxStep);
+    } else if (diff < -tolerance) {
+        plan.skip = static_cast<int>(-diff < maxStep ? -diff : maxStep);
+    }
+    return plan;
+}
+
+// A bomb a partner is carrying: our copy follows their Link until they throw it (or this long, whichever comes first).
+constexpr int64_t kBombHoldMaxMs = 12000;
+
+inline bool BombHoldExpired(int64_t sinceMs, int64_t nowMs) {
+    return nowMs - sinceMs > kBombHoldMaxMs;
+}
+
+inline int CountDroppedFlags32(const int32_t* mine, const int32_t* host, size_t words) {
+    int dropped = 0;
+    for (size_t i = 0; i < words; i++) {
+        uint32_t lost = static_cast<uint32_t>(mine[i]) & ~static_cast<uint32_t>(host[i]);
+        while (lost != 0) {
+            dropped += lost & 1;
+            lost >>= 1;
+        }
+    }
+    return dropped;
+}
+
+// Flags our save had that the host's does not: they are dropped when we adopt the host's world (reported to the player).
+inline int CountDroppedFlags(const uint16_t* mine, const uint16_t* host, size_t words) {
+    int dropped = 0;
+    for (size_t i = 0; i < words; i++) {
+        uint16_t lost = static_cast<uint16_t>(mine[i] & ~host[i]);
+        while (lost != 0) {
+            dropped += lost & 1;
+            lost = static_cast<uint16_t>(lost >> 1);
+        }
+    }
+    return dropped;
+}
 } // namespace CoopCore

@@ -13,7 +13,7 @@
  */
 
 void Anchor::SendPacket_SceneryBreak(int32_t scene, int32_t room, int32_t actorId, int32_t index, int32_t x, int32_t y,
-                                     int32_t z) {
+                                     int32_t z, uint32_t dmg) {
     if (!IsSaveLoaded()) {
         return;
     }
@@ -25,6 +25,7 @@ void Anchor::SendPacket_SceneryBreak(int32_t scene, int32_t room, int32_t actorI
     payload["room"] = room;
     payload["actorId"] = actorId;
     payload["index"] = index;
+    payload["dmg"] = dmg; // damage type of the hit that broke it (0 = unknown)
     payload["x"] = x;
     payload["y"] = y;
     payload["z"] = z;
@@ -37,7 +38,7 @@ void Anchor::HandlePacket_SceneryBreak(nlohmann::json payload) {
 }
 
 void Anchor::SendPacket_BombSpawn(int32_t scene, int32_t actorId, int32_t x, int32_t y, int32_t z, int32_t rotY,
-                                  int32_t speedX100, int32_t velYX100, int32_t timer, uint32_t netId, bool move) {
+                                  int32_t speedX100, int32_t velYX100, int32_t timer, uint32_t netId, int mode) {
     if (!IsSaveLoaded()) {
         return;
     }
@@ -55,7 +56,7 @@ void Anchor::SendPacket_BombSpawn(int32_t scene, int32_t actorId, int32_t x, int
     payload["velY"] = velYX100;
     payload["timer"] = timer;
     payload["netId"] = netId;
-    payload["move"] = move ? 1 : 0;
+    payload["move"] = mode; // 0 = new bomb, 1 = thrown again (move our copy), 2 = picked up (our copy follows his hand)
 
     SendJsonToRemote(payload);
 }

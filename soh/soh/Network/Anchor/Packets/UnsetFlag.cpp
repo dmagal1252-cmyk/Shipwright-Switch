@@ -1,3 +1,4 @@
+#include "soh/Network/Anchor/Coop.h"
 #include <nlohmann/json.hpp>
 
 #include "soh/Network/Anchor/Anchor.h"
@@ -97,12 +98,13 @@ void Anchor::HandlePacket_UnsetFlag(nlohmann::json payload) {
     } else {
         // Special case: Ignore water temple water level flags, stored at 0x1C, 0x1D, 0x1E.
         if (sceneNum == SCENE_WATER_TEMPLE && flagType == FLAG_SCENE_SWITCH &&
-            (flag == 0x1C || flag == 0x1D || flag == 0x1E)) {
+            (flag == 0x1C || flag == 0x1D || flag == 0x1E) && !Coop::ShareWorldEnabled()) {
             return;
         }
 
         // Special case: Ignore forest temple elevator flag, stored at 0x1B.
-        if (sceneNum == SCENE_FOREST_TEMPLE && flagType == FLAG_SCENE_SWITCH && flag == 0x1B) {
+        if (sceneNum == SCENE_FOREST_TEMPLE && flagType == FLAG_SCENE_SWITCH && flag == 0x1B &&
+            !Coop::ShareWorldEnabled()) {
             return;
         }
 
