@@ -1444,6 +1444,8 @@ bool IsSceneryId(int32_t id) {
         case ACTOR_OBJ_KIBAKO2:
         case ACTOR_OBJ_COMB:
         case ACTOR_EN_BOMBF:
+        case ACTOR_OBJ_BOMBIWA:
+        case ACTOR_OBJ_HAMISHI:
             return true;
         default:
             return false;
@@ -1614,6 +1616,28 @@ void TickWorld() {
     TickBombs();
 }
 
+// The kind of hit that breaks this particular object: one its own collider accepts (pots and grass take almost
+// anything, hammer rocks only the hammer, signs the sword...). 0 = no collider registered this frame (try again).
+uint32_t BreakingDamageFlags(Actor* actor) {
+    Collider* collider = FindAcCollider(actor, 0);
+    if (collider == nullptr) {
+        return 0;
+    }
+    ColliderInfo* info = SelectElement(collider, 0);
+    if (info == nullptr) {
+        return 0;
+    }
+    const uint32_t accepted = info->bumper.dmgFlags;
+    const uint32_t preferred[] = { DMG_EXPLOSIVE,     DMG_HAMMER_SWING, DMG_SLASH_MASTER, DMG_SLASH_KOKIRI,
+                                   DMG_BOOMERANG,     DMG_ARROW_NORMAL, DMG_DEKU_STICK,   DMG_HAMMER_JUMP };
+    for (uint32_t flag : preferred) {
+        if (accepted & flag) {
+            return flag;
+        }
+    }
+    return accepted & (~accepted + 1); // lowest accepted bit
+}
+
 // Called in stage 0 of the collision pass: actors have just been updated, none is being iterated.
 void ProcessWorldStage0() {
     if (!WorldSyncActive()) {
@@ -1651,15 +1675,24 @@ void ProcessWorldStage0() {
             sSceneryPending.erase(sSceneryPending.begin() + i);
             continue;
         }
-        if (pending.frames < kSceneryInjectFrames && (pending.frames % 2) == 0) {
-            HitEvent hit;
-            hit.col = 0;
-            hit.elem = 0;
-            hit.dmgFlags = static_cast<uint32_t>(DMG_EXPLOSIVE);
-            hit.effect = 0;
-            hit.damage = 1;
-            if (InjectHit(actor, hit, false) == HitResult::Applied && pending.frames == 0) {
+        if (actor->id == ACTOR_OBJ_KIBAKO2) {
+            // The large crate breaks (sound, pieces, drops) when Link rolls into it: the game flags it through home.rot.z
+            if (pending.frames == 0) {
+                actor->home.rot.z = 1;
                 sStats.sceneryBroken++;
+            }
+        } else if (pending.frames < kSceneryInjectFrames && (pending.frames % 2) == 0) {
+            const uint32_t flags = BreakingDamageFlags(actor);
+            if (flags != 0) {
+                HitEvent hit;
+                hit.col = 0;
+                hit.elem = 0;
+                hit.dmgFlags = flags;
+                hit.effect = 0;
+                hit.damage = 1;
+                if (InjectHit(actor, hit, false) == HitResult::Applied && pending.frames == 0) {
+                    sStats.sceneryBroken++;
+                }
             }
         }
         pending.frames++;
