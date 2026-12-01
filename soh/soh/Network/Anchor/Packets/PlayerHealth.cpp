@@ -16,6 +16,17 @@ void Anchor::SendPacket_PlayerHealth(int32_t delta, bool kill) {
         return;
     }
 
+    // The receiver only accepts |delta| <= kMaxHealthDelta (anything bigger is treated as a malformed packet). The game can ask
+    // for more (the "kill" damage is -(health + 1), up to -321 with 20 hearts), and a death must never be lost because of it.
+    if (delta > CoopCore::kMaxHealthDelta) {
+        delta = CoopCore::kMaxHealthDelta;
+    } else if (delta < -CoopCore::kMaxHealthDelta) {
+        delta = -CoopCore::kMaxHealthDelta;
+    }
+    if (delta == 0) {
+        delta = kill ? -1 : 1; // delta 0 is not valid on the wire either
+    }
+
     nlohmann::json payload;
     payload["type"] = PLAYER_HEALTH;
     payload["targetTeamId"] = CVarGetString(CVAR_REMOTE_ANCHOR("TeamId"), "default");

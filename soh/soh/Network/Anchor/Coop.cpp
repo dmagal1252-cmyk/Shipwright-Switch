@@ -882,7 +882,7 @@ void BackupSave(int fileNum) {
         std::filesystem::path dst = dir / BackupFileName(fileNum + 1, stamp);
         std::filesystem::copy_file(src, dst, std::filesystem::copy_options::skip_existing);
         sStats.savesBackedUp++;
-        CoopLog("save backup: %s -> backup-coop\%s", src.filename().string().c_str(), dst.filename().string().c_str());
+        CoopLog("save backup: %s -> backup-coop/%s", src.filename().string().c_str(), dst.filename().string().c_str());
         Notification::Emit({ .message = "Save backed up before syncing with your team (Save/backup-coop)" });
 
         std::vector<std::string> names;
