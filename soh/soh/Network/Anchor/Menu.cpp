@@ -277,6 +277,7 @@ void AnchorMainMenu(WidgetInfo& info) {
             ImGui::Text("Health: sent %u (+%u healing), received %u, applied %u", coopStats.healthSent,
                         coopStats.healSent, coopStats.healthReceived, coopStats.healthApplied);
         }
+        ImGui::Text("Boss/enemy life caught up with the owner's (joining a fight in progress): %u", coopStats.healthCaughtUp);
         ImGui::Text("Packets ignored from players of another age (other time): %u", coopStats.otherAgeIgnored);
         ImGui::Text("Quest flags caught by the safety net: %u (normally 0: the game reports them itself)", coopStats.flagsCaught);
         ImGui::Text("Save backups made this run: %u (Save/backup-coop)", coopStats.savesBackedUp);

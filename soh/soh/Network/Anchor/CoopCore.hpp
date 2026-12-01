@@ -103,6 +103,7 @@ struct Stats {
     uint32_t bottleApplied = 0;
     uint32_t bottleIgnored = 0;   // partner's change that did not fit our bottles (nothing to empty / no free bottle)
     uint32_t bottleCollapsed = 0; // the same bottle got by both players at once, counted once
+    uint32_t healthCaughtUp = 0;  // enemy/boss copies whose life was lowered to the owner's (joining a fight in progress)
     uint32_t otherAgeIgnored = 0; // combat / position packets ignored because the sender is in another time (Link age)
     uint32_t flagsCaught = 0;     // quest flags the safety net found set without the hooks noticing, and sent
     uint32_t savesBackedUp = 0;   // copies of the save file made before a co-op session could change it
@@ -241,6 +242,22 @@ class DeadKeySet {
     // Returns true if the key was present.
     bool Remove(const ActorKey& key) {
         return keys.erase(key) > 0;
+    }
+
+    // Drops every key whose (scene, room) is not in keepRooms. Returns how many were removed.
+    // A defeat only matters while somebody is in the room where it happened: once everybody has left, the room starts over
+    // (enemies that come back when you leave and re-enter must keep coming back).
+    size_t PurgeRoomsExcept(const std::set<std::pair<int32_t, int32_t>>& keepRooms) {
+        size_t removed = 0;
+        for (auto it = keys.begin(); it != keys.end();) {
+            if (keepRooms.find({ it->scene, it->room }) == keepRooms.end()) {
+                it = keys.erase(it);
+                removed++;
+            } else {
+                ++it;
+            }
+        }
+        return removed;
     }
 
     // Drops every key whose scene is not in keepScenes. Returns how many were removed.
@@ -735,6 +752,7 @@ struct StateEntry {
     float x = 0, y = 0, z = 0;
     int32_t rotY = 0;      // world.rot.y (s16)
     int32_t shapeRotY = 0; // shape.rot.y (s16)
+    int32_t health = -1;   // colChkInfo.health (u8), -1 = unknown. Lets a player who joins a fight catch up with its life.
 };
 
 // Latest news about an enemy from its owner, kept by the other devices.
@@ -742,6 +760,7 @@ struct PuppetState {
     float x = 0, y = 0, z = 0;
     int32_t rotY = 0;
     int32_t shapeRotY = 0;
+    int32_t health = -1;
     uint32_t fromClientId = 0;
     int64_t receivedFrame = 0;
 };
@@ -752,14 +771,14 @@ inline double Round1(double v) {
     return std::floor(v * 10.0 + 0.5) / 10.0;
 }
 
-// Entries travel as arrays [actorId, index, x, y, z, rotY, shapeRotY] to keep the packet small.
+// Entries travel as arrays [actorId, index, x, y, z, rotY, shapeRotY, health] to keep the packet small (7 fields = no health).
 inline void StatesToJson(int32_t scene, int32_t room, const std::vector<StateEntry>& entries, nlohmann::json& j) {
     j["scene"] = scene;
     j["room"] = room;
     nlohmann::json list = nlohmann::json::array();
     for (const StateEntry& e : entries) {
         list.push_back(nlohmann::json::array(
-            { e.actorId, e.index, Round1(e.x), Round1(e.y), Round1(e.z), e.rotY, e.shapeRotY }));
+            { e.actorId, e.index, Round1(e.x), Round1(e.y), Round1(e.z), e.rotY, e.shapeRotY, e.health }));
     }
     j["e"] = list;
 }
@@ -775,10 +794,10 @@ inline bool StatesFromJson(const nlohmann::json& j, int32_t& scene, int32_t& roo
     }
     std::vector<StateEntry> entries;
     for (const auto& item : *it) {
-        if (!item.is_array() || item.size() != 7) {
+        if (!item.is_array() || (item.size() != 7 && item.size() != 8)) {
             return false;
         }
-        for (size_t i = 0; i < 7; i++) {
+        for (size_t i = 0; i < item.size(); i++) {
             if (!item[i].is_number()) {
                 return false;
             }
@@ -800,6 +819,10 @@ inline bool StatesFromJson(const nlohmann::json& j, int32_t& scene, int32_t& roo
         e.z = static_cast<float>(z);
         e.rotY = static_cast<int32_t>(rot);
         e.shapeRotY = static_cast<int32_t>(srot);
+        if (item.size() == 8) {
+            int64_t hp = item[7].get<int64_t>();
+            e.health = (hp >= 0 && hp <= 255) ? static_cast<int32_t>(hp) : -1; // anything odd = unknown
+        }
         entries.push_back(e);
     }
     scene = static_cast<int32_t>(s);
@@ -819,6 +842,47 @@ inline uint32_t PickOwner(uint32_t selfId, const std::vector<uint32_t>& others) 
         }
     }
     return owner;
+}
+
+// Sticky owner (so a player can join a fight in progress without taking the enemies over): the owner of a room's enemies
+// stays the owner. `fresh` = the other players that have sent us enemy states recently (they are the ones simulating),
+// `selfWasOwner` = this device has been simulating the room, `listening` = this device just entered the room and is still
+// waiting to hear whether somebody already simulates it.
+// Returns 0 = undecided (still listening: behave on our own, claim nothing).
+// If several candidates exist (two players claimed at the same moment) the lowest id wins, so everybody agrees.
+constexpr int kOwnerListenFrames = 30; // ~1.5 s after entering a room with other players in it
+constexpr int kOwnerFreshFrames = 40;  // a state this recent means its sender is simulating the room
+
+inline uint32_t ChooseOwner(uint32_t selfId, bool selfWasOwner, const std::vector<uint32_t>& others,
+                            const std::vector<uint32_t>& fresh, bool listening) {
+    uint32_t best = 0;
+    auto consider = [&](uint32_t id) {
+        if (id != 0 && (best == 0 || id < best)) {
+            best = id;
+        }
+    };
+    for (uint32_t id : fresh) {
+        for (uint32_t other : others) {
+            if (id == other) {
+                consider(id);
+            }
+        }
+    }
+    if (selfWasOwner) {
+        consider(selfId);
+    }
+    if (best != 0) {
+        return best;
+    }
+    if (listening) {
+        return 0;
+    }
+    return PickOwner(selfId, others);
+}
+
+// A puppet only ever lowers its life to the owner's (hits are replayed on both copies, so the owner's value is the truth).
+inline bool ShouldCatchUpHealth(int32_t localHealth, int32_t ownerHealth) {
+    return ownerHealth > 0 && ownerHealth < localHealth;
 }
 
 // One frame of following the owner: moves cur toward target. Returns the new value.

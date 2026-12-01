@@ -337,6 +337,11 @@ int sStateTick = 0;
 bool sPuppetRoom = false; // this frame: somebody else owns the enemies of the room we are in
 uint32_t sOwnerId = 0;
 bool sWasOwner = false;
+std::map<uint32_t, int> sLastClientScene;      // scene each partner was in at the last check (boss fight alert)
+std::map<uint32_t, int64_t> sLastStateFrame; // frame when each other player last sent us enemy states for this room
+int sOwnerRoomKey = -1;                       // scene * 256 + room that the ownership below refers to
+int64_t sListenUntilFrame = 0;                // after entering a room with others: listen before claiming it
+bool sWasAloneHere = false;                   // we have been alone in this room: when somebody joins, we are the owner
 
 bool PositionsSyncedFor(const Actor* actor) {
     if (actor->category == ACTORCAT_ENEMY) {
@@ -380,10 +385,43 @@ void UpdateOwnership() {
             CoopLog("no longer sharing enemy positions (alone in the room or option off)");
         }
         sWasOwner = false;
+        if (gPlayState != nullptr && others.empty()) {
+            // Alone here: whoever joins later joins OUR room (our enemies and fight stay as they are)
+            sOwnerRoomKey = gPlayState->sceneNum * 256 + gPlayState->roomCtx.curRoom.num;
+            sWasAloneHere = true;
+        }
         return;
     }
 
-    sOwnerId = PickOwner(self, others);
+    // Sticky owner: whoever already simulates the room keeps it (a player who joins a fight in progress follows it, even
+    // with a lower id). A player that just entered listens for a moment before claiming anything.
+    const int64_t frame = static_cast<int64_t>(gPlayState->gameplayFrames);
+    const int roomKey = gPlayState->sceneNum * 256 + gPlayState->roomCtx.curRoom.num;
+    if (roomKey != sOwnerRoomKey) {
+        sOwnerRoomKey = roomKey;
+        sListenUntilFrame = frame + kOwnerListenFrames;
+        sLastStateFrame.clear();
+        sWasOwner = false; // a new room: nothing is decided yet
+        sWasAloneHere = false;
+    }
+    std::vector<uint32_t> fresh;
+    for (const auto& [id, lastFrame] : sLastStateFrame) {
+        if (frame - lastFrame <= kOwnerFreshFrames) {
+            fresh.push_back(id);
+        }
+    }
+    // having been alone in this very room counts as already owning it: the newcomer is the one who listens
+    const bool selfWasOwner = sWasOwner || sWasAloneHere;
+    sWasAloneHere = false;
+    uint32_t chosen = ChooseOwner(self, selfWasOwner, others, fresh, frame < sListenUntilFrame);
+    if (chosen == 0) {
+        // still listening: behave on our own, claim nothing
+        sPuppetRoom = false;
+        sOwnerId = 0;
+        sWasOwner = false;
+        return;
+    }
+    sOwnerId = chosen;
     sPuppetRoom = sOwnerId != self;
     bool owner = !sPuppetRoom;
     if (owner && !sWasOwner) {
@@ -429,6 +467,7 @@ void SendStates() {
             entry.z = actor->world.pos.z;
             entry.rotY = actor->world.rot.y;
             entry.shapeRotY = actor->shape.rot.y;
+            entry.health = actor->colChkInfo.health;
             entries.push_back(entry);
         }
     }
@@ -489,6 +528,10 @@ void Reset() {
     sPuppets.clear();
     sPuppetRoom = false;
     sWasOwner = false;
+    sWasAloneHere = false;
+    sOwnerRoomKey = -1;
+    sLastStateFrame.clear();
+    sLastClientScene.clear();
     sAnnounced.Clear();
     sRemoteDead.Clear();
     sHits.clear();
@@ -898,6 +941,39 @@ void TickQuestFlags() {
     }
 }
 
+// Boss fight alert: a partner just entered a boss room. Nobody is dragged along: the message says how to join (the teleport
+// button of the Anchor window), and the fight can be joined at any moment, in progress.
+bool IsBossScene(int scene) {
+    return scene == SCENE_DEKU_TREE_BOSS || scene == SCENE_DODONGOS_CAVERN_BOSS || scene == SCENE_JABU_JABU_BOSS ||
+           scene == SCENE_FOREST_TEMPLE_BOSS || scene == SCENE_FIRE_TEMPLE_BOSS || scene == SCENE_WATER_TEMPLE_BOSS ||
+           scene == SCENE_SPIRIT_TEMPLE_BOSS || scene == SCENE_SHADOW_TEMPLE_BOSS || scene == SCENE_GANONDORF_BOSS ||
+           scene == SCENE_GANON_BOSS;
+}
+
+void TickBossAlert() {
+    Anchor* anchor = Anchor::Instance;
+    if (anchor == nullptr || gPlayState == nullptr || !anchor->IsSaveLoaded()) {
+        return;
+    }
+    for (auto& [id, client] : anchor->clients) {
+        if (client.self || !client.online || !client.isSaveLoaded) {
+            sLastClientScene.erase(id);
+            continue;
+        }
+        auto it = sLastClientScene.find(id);
+        const int before = it != sLastClientScene.end() ? it->second : -1;
+        sLastClientScene[id] = client.sceneNum;
+        if (before != -1 && before != client.sceneNum && IsBossScene(client.sceneNum) &&
+            client.sceneNum != gPlayState->sceneNum) {
+            Notification::Emit({ .prefix = client.name,
+                                 .message = "started a boss fight (" + SohUtils::GetSceneName(client.sceneNum) +
+                                            "): use the teleport button to join",
+                                 .suffix = "" });
+            CoopLog("partner %s entered a boss room (scene %d)", client.name.c_str(), static_cast<int>(client.sceneNum));
+        }
+    }
+}
+
 void TickHeartsButton(); // partner hearts, further down
 
 void OnFrame() {
@@ -908,6 +984,7 @@ void OnFrame() {
         sBackupOnConnect = false;
         BackupSave(gSaveContext.fileNum);
     }
+    TickBossAlert();
     TickBottles();
     TickQuestFlags();
     TickHealing();
@@ -1047,6 +1124,7 @@ void HandleRemoteState(const nlohmann::json& payload) {
         sPuppets.clear(); // cannot happen with real rooms; keeps memory bounded whatever arrives
     }
     int64_t frame = static_cast<int64_t>(gPlayState->gameplayFrames);
+    sLastStateFrame[from] = frame; // this player is simulating the room (see UpdateOwnership)
     for (const StateEntry& entry : entries) {
         ActorKey key;
         key.scene = scene;
@@ -1059,6 +1137,7 @@ void HandleRemoteState(const nlohmann::json& payload) {
         state.z = entry.z;
         state.rotY = entry.rotY;
         state.shapeRotY = entry.shapeRotY;
+        state.health = entry.health;
         state.fromClientId = from;
         state.receivedFrame = frame;
     }
@@ -1106,6 +1185,13 @@ void OnActorUpdated(void* actorPtr) {
     }
     actor->world.rot.y = static_cast<s16>(StepAngle(actor->world.rot.y, state.rotY));
     actor->shape.rot.y = static_cast<s16>(StepAngle(actor->shape.rot.y, state.shapeRotY));
+    // Catch up with the owner's life (joining a fight in progress): only ever lower it, never past what the owner has
+    if (ShouldCatchUpHealth(actor->colChkInfo.health, state.health)) {
+        CoopLog("catching up with the owner's life: %s %u -> %d", KeyLabel(key).c_str(),
+                static_cast<unsigned>(actor->colChkInfo.health), static_cast<int>(state.health));
+        actor->colChkInfo.health = static_cast<u8>(state.health);
+        sStats.healthCaughtUp++;
+    }
     sStats.puppetFrames++;
 }
 
@@ -1293,16 +1379,17 @@ void OnSceneSpawnActors() {
     std::lock_guard<std::recursive_mutex> lock(sMutex);
     sPuppets.clear(); // a new room: the owner's old news is about other enemies
 
-    // Keep bookkeeping only for scenes somebody is in
-    std::set<int32_t> keepScenes;
-    keepScenes.insert(gPlayState->sceneNum);
+    // Keep the "already defeated" bookkeeping only for rooms somebody is in. When everybody has left a room it starts over,
+    // so the enemies that come back when you leave and re-enter a room keep coming back (as in the original game).
+    std::set<std::pair<int32_t, int32_t>> keepRooms;
+    keepRooms.insert({ gPlayState->sceneNum, gPlayState->roomCtx.curRoom.num });
     for (auto& [clientId, client] : Anchor::Instance->clients) {
-        if (client.online && client.isSaveLoaded) {
-            keepScenes.insert(client.sceneNum);
+        if (client.online && client.isSaveLoaded && !client.self) {
+            keepRooms.insert({ client.sceneNum, client.curRoomNum });
         }
     }
-    sAnnounced.PurgeScenesExcept(keepScenes);
-    sRemoteDead.PurgeScenesExcept(keepScenes);
+    sAnnounced.PurgeRoomsExcept(keepRooms);
+    sRemoteDead.PurgeRoomsExcept(keepRooms);
 
     int keyedEnemies = 0;
     int keyedBosses = 0;
