@@ -1330,6 +1330,22 @@ inline PhasePlan PlanPhase(int64_t ownerAge, int64_t localAge, int latency = kPh
     return plan;
 }
 
+// Who decides where a mechanism is. The player standing on it (he is using it) leads it; otherwise the owner of the room
+// does. With two players on it, the lowest client id leads (everybody agrees).
+constexpr int kMotionClaimHold = 30; // frames a claim keeps leading after its last packet (1.5 s)
+
+inline bool ClaimWins(uint32_t challenger, uint32_t holder) {
+    return challenger < holder;
+}
+
+// Should an entry of a WORLD_MOTION packet be taken? `haveFreshClaim`: somebody (freshClaimFrom) is leading it right now.
+inline bool AcceptMotionEntry(bool claim, bool fromOwner, bool haveFreshClaim, uint32_t freshClaimFrom, uint32_t from) {
+    if (claim) {
+        return !haveFreshClaim || freshClaimFrom == from || ClaimWins(from, freshClaimFrom);
+    }
+    return fromOwner && !haveFreshClaim; // the owner's word does not override somebody who is standing on it
+}
+
 // A bomb a partner is carrying: our copy follows their Link until they throw it (or this long, whichever comes first).
 constexpr int64_t kBombHoldMaxMs = 12000;
 

@@ -37,6 +37,22 @@ void Anchor::HandlePacket_SetFlag(nlohmann::json payload) {
     }
 
     s16 sceneNum = payload.at("sceneNum").get<s16>();
+
+    // A partner changed the water level while our Link is in the Water Temple: the water actor answers with a camera
+    // cutscene, so it waits (up to ~10 s) until he is not talking, in a cutscene or fighting
+    if (sceneNum == SCENE_WATER_TEMPLE && payload.at("flagType").get<s16>() == FLAG_SCENE_SWITCH &&
+        (payload.at("flag").get<s16>() == 0x1C || payload.at("flag").get<s16>() == 0x1D ||
+         payload.at("flag").get<s16>() == 0x1E) &&
+        Coop::ShareWaterEnabled() && gPlayState != nullptr && gPlayState->sceneNum == SCENE_WATER_TEMPLE &&
+        Coop::PlayerBusyForWorldEvent()) {
+        const int tries = payload.value("_defer", 0);
+        if (tries < 200) {
+            payload["_defer"] = tries + 1;
+            std::lock_guard<std::mutex> lock(incomingPacketQueueMutex);
+            incomingPacketQueue.push(payload);
+            return;
+        }
+    }
     s16 flagType = payload.at("flagType").get<s16>();
     s16 flag = payload.at("flag").get<s16>();
 
@@ -62,7 +78,7 @@ void Anchor::HandlePacket_SetFlag(nlohmann::json payload) {
         // Special case: Ignore water temple water level flags, stored at 0x1C, 0x1D, 0x1E.
         // (with the shared world the water level is shared too: the water actor follows the flags)
         if (sceneNum == SCENE_WATER_TEMPLE && flagType == FLAG_SCENE_SWITCH &&
-            (flag == 0x1C || flag == 0x1D || flag == 0x1E) && !Coop::ShareWorldEnabled()) {
+            (flag == 0x1C || flag == 0x1D || flag == 0x1E) && !Coop::ShareWaterEnabled()) {
             return;
         }
 

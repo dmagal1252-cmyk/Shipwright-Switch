@@ -48,6 +48,16 @@ void OnLocalHealthChange(int16_t amount);
 void OnWorldActorKilled(void* actor);  // Actor_Kill: scenery (grass, pots, rocks, crates) that broke by itself
 void OnWorldActorSpawned(void* actor); // an actor was spawned: scenery that the team already broke does not come back
 void OnWorldShouldActorUpdate(void* actor, bool* should); // mechanisms: keep in phase with the owner's
+bool ShareWaterEnabled();            // the water level of the Water Temple is shared (needs the shared world)
+bool PlayerBusyForWorldEvent();      // our Link is talking / in a cutscene / dead / locked on an enemy
+// Guest save protection: while the world of the host is adopted, the save file on disk is not written (the host's world is
+// only in memory); closing the game gives the player's own save back. CommitGuestWorld() keeps the adopted world once.
+void BeginGuestSession(int fileNum);
+void EndGuestSession();
+bool GuestSessionActive();
+int GuestSkippedSaves();
+bool ShouldSkipSaveWrite(int fileNum); // called by the save manager (any thread)
+void CommitGuestWorld();
 bool ShareWorldEnabled(); // the shared world (scenery, bombs, mechanisms, water level, elevator) is on
 void OnWorldSceneInit();               // a scene is loading: forget which room the world bookkeeping refers to
 void HandleRemoteScenery(const nlohmann::json& payload);

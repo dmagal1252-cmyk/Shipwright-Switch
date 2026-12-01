@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdlib>
@@ -28,6 +29,7 @@
 #include "soh/Notification/Notification.h"
 #include "soh/ObjectExtension/ActorListIndex.h"
 #include "soh/util.h"
+#include "soh/SaveManager.h"
 
 extern "C" {
 #include "macros.h"
@@ -60,6 +62,10 @@ constexpr int kMaxSentPerFrame = 24;  // outgoing damage packets per frame
 
 std::recursive_mutex sMutex;
 int64_t NowMs(); // (defined further down)
+std::atomic<int> sGuestFile{ -1 };   // save slot whose file is protected (guest session), -1 = none
+std::atomic<bool> sCommitWrite{ false }; // the next write of that file is allowed (the player asked to keep the world)
+std::atomic<bool> sSkippedNotice{ false };
+std::atomic<int> sSkippedSaves{ 0 };
 std::map<Actor*, int64_t> sRemoteRuntime; // enemies created while playing that the PARTNER hit / killed here (exact copy)
 DeadKeySet sAnnounced;  // defeats already communicated (sent or received) for the current incarnation of the enemy
 DeadKeySet sRemoteDead; // defeats the partner reported for enemies that are not loaded here (yet)
@@ -545,6 +551,9 @@ bool TargetingEnabled() {
 }
 
 void ApplyFirstRunDefaults() {
+    // Loading a save file ends a guest session (the player's own file is what gets loaded)
+    GameInteractor::Instance->RegisterGameHook<GameInteractor::OnLoadGame>([](int32_t) { EndGuestSession(); });
+
     static const char* const kDefaultsOn[] = { CVAR_ENHANCEMENT("DpadEquips"),
                                                CVAR_ENHANCEMENT("AssignableTunicsAndBoots") };
     bool changed = false;
@@ -1503,6 +1512,8 @@ struct MotionTrack {
 };
 
 struct MotionNews {
+    bool claim = false;  // sent by somebody standing on it (not by the owner of the room)
+    uint32_t from = 0;
     int64_t age = 0;
     bool active = false; // the owner sees it moving: its age means something
     float x = 0, y = 0, z = 0;
@@ -1588,10 +1599,6 @@ bool WorldSyncActive() {
            anchor->IsSaveLoaded();
 }
 
-bool IsBreakableCategory(const Actor* actor) {
-    return actor->category == ACTORCAT_PROP || actor->category == ACTORCAT_BG;
-}
-
 bool IsSceneryId(int32_t id) {
     switch (id) {
         case ACTOR_EN_KUSA:
@@ -1604,6 +1611,27 @@ bool IsSceneryId(int32_t id) {
         case ACTOR_OBJ_BOMBIWA:
         case ACTOR_OBJ_HAMISHI:
         case ACTOR_EN_KANBAN:
+        // Audit of the 257 scenery / background / action actors (the ones that have AC_HIT and Actor_Kill): these break by a
+        // hit. Left out on purpose (not breakables): En_Niw, En_Nutsball, En_G_Switch, En_Si, En_Wonder_Item, Item_Shield,
+        // En_Reeba, En_Dnt_Nomal, En_Honotrap, En_Gs, En_Yabusame_Mark, En_Syateki_Niw, Shot_Sun, Demo_Kekkai, Bg_Po_Event,
+        // Bg_Bdan_Switch, Obj_Lightswitch, Bg_Gnd_Soulmeiro, Bg_Jya_Ironobj, Bg_Mori_Hashigo, Bg_Haka_Trap.
+        case ACTOR_BG_BREAKWALL:
+        case ACTOR_BG_HAKA_TUBO:
+        case ACTOR_BG_HAKA_ZOU:
+        case ACTOR_BG_HIDAN_DALM:
+        case ACTOR_BG_HIDAN_HAMSTEP:
+        case ACTOR_BG_ICE_SHELTER:
+        case ACTOR_BG_ICE_TURARA:
+        case ACTOR_BG_JYA_BOMBIWA:
+        case ACTOR_BG_JYA_MEGAMI:
+        case ACTOR_BG_MIZU_BWALL:
+        case ACTOR_BG_SPOT08_BAKUDANKABE:
+        case ACTOR_BG_SPOT11_BAKUDANKABE:
+        case ACTOR_BG_SPOT16_BOMBSTONE:
+        case ACTOR_BG_SPOT18_BASKET:
+        case ACTOR_EN_TUBO_TRAP:
+        case ACTOR_EN_WOOD02:
+        case ACTOR_OBJ_ICE_POLY:
             return true;
         default:
             return false;
@@ -1638,8 +1666,8 @@ Actor* FindSceneryActor(const SceneryKey& key) {
             if (actor->update == nullptr || actor->id != key.actorId) {
                 continue;
             }
-            if (!IsSceneryId(actor->id) && !IsBreakableCategory(actor)) {
-                continue; // only scenery / background actors can be broken by a partner (never an enemy or an NPC)
+            if (!IsSceneryId(actor->id)) {
+                continue; // only the listed scenery can be broken by a partner (never an enemy or an NPC)
             }
             if (actor->id == ACTOR_EN_KANBAN && actor->params == ENKANBAN_PIECE) {
                 continue; // a flying piece of a broken sign, not the sign
@@ -1661,6 +1689,28 @@ void AnnounceScenery(const Actor* actor, uint32_t dmg = 0) {
                                               key.x, key.y, key.z, dmg);
     sStats.sceneryOut++;
     CoopLog("sent scenery break actor=0x%X at (%d,%d,%d)", key.actorId, key.x, key.y, key.z);
+}
+
+uint16_t BreakSfxFor(int32_t actorId) {
+    switch (actorId) {
+        case ACTOR_EN_KUSA:
+        case ACTOR_EN_WOOD02:
+            return NA_SE_EV_PLANT_BROKEN;
+        case ACTOR_OBJ_TSUBO:
+        case ACTOR_BG_HAKA_TUBO:
+        case ACTOR_EN_TUBO_TRAP:
+            return NA_SE_EV_POT_BROKEN;
+        case ACTOR_OBJ_KIBAKO:
+        case ACTOR_OBJ_KIBAKO2:
+        case ACTOR_OBJ_COMB:
+            return NA_SE_EV_WOODBOX_BREAK;
+        case ACTOR_EN_ISHI:
+        case ACTOR_OBJ_BOMBIWA:
+        case ACTOR_OBJ_HAMISHI:
+            return NA_SE_EV_ROCK_BROKEN;
+        default:
+            return NA_SE_EV_WALL_BROKEN;
+    }
 }
 
 // Grass bushes that are cut leave a stump (the actor stays): its "destroyed" flag is the only sign. Only a flag that
@@ -1761,7 +1811,7 @@ void TickBombs() {
                 } else if (!held) {
                     const Actor& hand = carrier->second.player->actor;
                     actor->world.pos.x = hand.world.pos.x;
-                    actor->world.pos.y = hand.world.pos.y + 45.0f;
+                    actor->world.pos.y = hand.world.pos.y + static_cast<float>(CVarGetInteger(CVAR_REMOTE_ANCHOR("Coop.BombHandHeight"), 45));
                     actor->world.pos.z = hand.world.pos.z;
                     actor->speedXZ = 0.0f;
                     actor->velocity.y = 0.0f;
@@ -1949,7 +1999,8 @@ bool Differs(const Vec3s& a, const Vec3s& b) {
     return a.x != b.x || a.y != b.y || a.z != b.z;
 }
 
-// Owner: tell where the mechanisms that are moving are. Others: pull ours to the owner's place.
+// Who decides where a mechanism is: the player standing on it (he is using it), otherwise the owner of the room. Everybody
+// else is pulled to that place and kept at the same point of its cycle.
 void TickMotion() {
     static uint32_t sLastMotionOwner = 0;
     if (sOwnerId != sLastMotionOwner) {
@@ -1959,8 +2010,7 @@ void TickMotion() {
         sMotionNews.clear();
     }
     const int64_t frame = static_cast<int64_t>(gPlayState->gameplayFrames);
-    // Some scenes keep their mechanisms local on purpose (the water level drives the Water Temple's platforms, Ganon's
-    // tower collapse is on a timer), and nothing is pulled while a cutscene runs here.
+    // Ganon's tower collapse is on a timer per player and stays local; nothing is pulled while a cutscene runs here.
     sPhaseBudget = kPhaseBudgetPerFrame;
     if (MotionSceneIsLocal(gPlayState->sceneNum, SCENE_GANONS_TOWER_COLLAPSE_EXTERIOR,
                            SCENE_GANONS_TOWER_COLLAPSE_INTERIOR)) {
@@ -1968,9 +2018,24 @@ void TickMotion() {
         return;
     }
     const bool owner = sWasOwner && !sPuppetRoom;
-    const bool follower = sPuppetRoom && SyncPositionsEnabled() && gPlayState->csCtx.state == CS_STATE_IDLE;
+    const bool pullAllowed = SyncPositionsEnabled() && gPlayState->csCtx.state == CS_STATE_IDLE;
+    const bool follower = sPuppetRoom && pullAllowed;
+    const uint32_t myId = Anchor::Instance->ownClientId;
     nlohmann::json entries = nlohmann::json::array();
+    bool anyClaim = false;
     std::map<Actor*, MotionTrack> next;
+
+    // The mechanism our Link is standing on (a lift, an elevator, a platform that goes down with weight)
+    Actor* standingOn = nullptr;
+    {
+        Player* me = GET_PLAYER(gPlayState);
+        if (me != nullptr && (me->actor.bgCheckFlags & BGCHECKFLAG_GROUND) && me->actor.floorBgId != BGCHECK_SCENE) {
+            DynaPolyActor* dyna = DynaPoly_GetActor(&gPlayState->colCtx, me->actor.floorBgId);
+            if (dyna != nullptr) {
+                standingOn = &dyna->actor;
+            }
+        }
+    }
 
     const int categories[2] = { ACTORCAT_BG, ACTORCAT_PROP };
     for (int category : categories) {
@@ -2004,54 +2069,74 @@ void TickMotion() {
                 track.iz = static_cast<int32_t>(std::lround(actor->home.pos.z));
             }
 
-            if (follower) {
-                auto news = sMotionNews.find({ actor->id, track.index, track.ix, track.iy, track.iz });
-                if (news != sMotionNews.end() && news->second.frame > track.appliedFrame) {
-                    const MotionNews& n = news->second;
-                    track.appliedFrame = n.frame;
-                    const float dx = n.x - actor->world.pos.x;
-                    const float dy = n.y - actor->world.pos.y;
-                    const float dz = n.z - actor->world.pos.z;
-                    const float drift = std::sqrt(dx * dx + dy * dy + dz * dz);
-                    const bool rotOff = actor->world.rot.x != n.rot[0] || actor->world.rot.y != n.rot[1] ||
-                                        actor->world.rot.z != n.rot[2] || actor->shape.rot.x != n.shape[0] ||
-                                        actor->shape.rot.y != n.shape[1] || actor->shape.rot.z != n.shape[2];
-                    if (drift > kMotionSnapEpsilon || rotOff) {
-                        actor->world.pos.x = n.x;
-                        actor->world.pos.y = n.y;
-                        actor->world.pos.z = n.z;
-                        actor->world.rot.x = n.rot[0];
-                        actor->world.rot.y = n.rot[1];
-                        actor->world.rot.z = n.rot[2];
-                        actor->shape.rot.x = n.shape[0];
-                        actor->shape.rot.y = n.shape[1];
-                        actor->shape.rot.z = n.shape[2];
-                        sStats.motionSnaps++;
-                        if (drift > 12.0f) {
-                            sStats.motionBigSnaps++;
-                        }
-                        track.movedFrame = frame; // we moved it: it counts as moving for the next frame's comparison
-                    }
-                    // Same point of its cycle as the owner's copy: run the updates we are missing, or hold back
-                    if (n.active && PhaseLockEnabled()) {
-                        const PhasePlan plan = PlanPhase(n.age, track.age);
-                        track.extra = plan.extra;
-                        track.skip = plan.skip;
-                        if (plan.extra != 0 || plan.skip != 0) {
-                            sStats.motionPhaseFixes++;
-                        }
-                    } else {
-                        track.extra = 0;
-                        track.skip = 0;
-                    }
+            // Who leads this mechanism now: our Link if he stands on one that moves (unless a partner with a lower id also
+            // does), a partner standing on it, or the owner of the room
+            const bool iAmOnIt = actor == standingOn && track.movedFrame > -1000;
+            auto newsIt = sMotionNews.find({ actor->id, track.index, track.ix, track.iy, track.iz });
+            bool useNews = false;
+            if (newsIt != sMotionNews.end() && pullAllowed) {
+                const MotionNews& n = newsIt->second;
+                const bool claimFresh = n.claim && (frame - n.frame) <= kMotionClaimHold;
+                if (claimFresh) {
+                    useNews = !iAmOnIt || ClaimWins(n.from, myId);
+                } else {
+                    useNews = follower && !iAmOnIt;
                 }
-            } else if (owner && entries.size() < kMaxMotionEntries &&
-                       SendMechanism(frame, track.movedFrame, kMotionActiveFrames, sMotionPackets, kMotionIdleEvery)) {
+            }
+            const bool leading = iAmOnIt && !useNews;
+
+            if (useNews && newsIt->second.frame > track.appliedFrame) {
+                const MotionNews& n = newsIt->second;
+                track.appliedFrame = n.frame;
+                const float dx = n.x - actor->world.pos.x;
+                const float dy = n.y - actor->world.pos.y;
+                const float dz = n.z - actor->world.pos.z;
+                const float drift = std::sqrt(dx * dx + dy * dy + dz * dz);
+                const bool rotOff = actor->world.rot.x != n.rot[0] || actor->world.rot.y != n.rot[1] ||
+                                    actor->world.rot.z != n.rot[2] || actor->shape.rot.x != n.shape[0] ||
+                                    actor->shape.rot.y != n.shape[1] || actor->shape.rot.z != n.shape[2];
+                if (drift > kMotionSnapEpsilon || rotOff) {
+                    actor->world.pos.x = n.x;
+                    actor->world.pos.y = n.y;
+                    actor->world.pos.z = n.z;
+                    actor->world.rot.x = n.rot[0];
+                    actor->world.rot.y = n.rot[1];
+                    actor->world.rot.z = n.rot[2];
+                    actor->shape.rot.x = n.shape[0];
+                    actor->shape.rot.y = n.shape[1];
+                    actor->shape.rot.z = n.shape[2];
+                    sStats.motionSnaps++;
+                    if (drift > 12.0f) {
+                        sStats.motionBigSnaps++;
+                    }
+                    track.movedFrame = frame; // we moved it: it counts as moving for the next frame's comparison
+                }
+                // Same point of its cycle as the leader's copy: run the updates we are missing, or hold back
+                if (n.active && PhaseLockEnabled()) {
+                    const PhasePlan plan = PlanPhase(n.age, track.age);
+                    track.extra = plan.extra;
+                    track.skip = plan.skip;
+                    if (plan.extra != 0 || plan.skip != 0) {
+                        sStats.motionPhaseFixes++;
+                    }
+                } else {
+                    track.extra = 0;
+                    track.skip = 0;
+                }
+            } else if (!useNews && (leading || (owner && SendMechanism(frame, track.movedFrame, kMotionActiveFrames,
+                                                                      sMotionPackets, kMotionIdleEvery))) &&
+                       entries.size() < kMaxMotionEntries) {
+                if (leading) {
+                    anyClaim = true;
+                    track.extra = 0;
+                    track.skip = 0;
+                }
                 entries.push_back(nlohmann::json::array(
-                    { actor->id, track.ix, track.iy, track.iz, Json::Round1(actor->world.pos.x), Json::Round1(actor->world.pos.y),
-                      Json::Round1(actor->world.pos.z), actor->world.rot.x, actor->world.rot.y, actor->world.rot.z,
-                      actor->shape.rot.x, actor->shape.rot.y, actor->shape.rot.z, track.index, track.age,
-                      (frame - track.movedFrame <= kMotionActiveFrames) ? 1 : 0 }));
+                    { actor->id, track.ix, track.iy, track.iz, Json::Round1(actor->world.pos.x),
+                      Json::Round1(actor->world.pos.y), Json::Round1(actor->world.pos.z), actor->world.rot.x,
+                      actor->world.rot.y, actor->world.rot.z, actor->shape.rot.x, actor->shape.rot.y, actor->shape.rot.z,
+                      track.index, track.age, (leading || frame - track.movedFrame <= kMotionActiveFrames) ? 1 : 0,
+                      leading ? 1 : 0 }));
             }
 
             track.prevPos = actor->world.pos;
@@ -2062,7 +2147,7 @@ void TickMotion() {
     }
     sMotion.swap(next);
 
-    if (owner && !entries.empty() && (++sMotionTick % kMotionSendEveryFrames) == 0) {
+    if (!entries.empty() && (owner || anyClaim) && (++sMotionTick % kMotionSendEveryFrames) == 0) {
         Anchor::Instance->SendPacket_WorldMotion(gPlayState->sceneNum, gPlayState->roomCtx.curRoom.num, entries);
         sStats.motionSent++;
         sMotionPackets++;
@@ -2072,6 +2157,10 @@ void TickMotion() {
 // A guest that loaded its save before the host loaded its own got a stale world (or none): when the host's save becomes
 // loaded, ask for the host's world again. (The request made when the guest itself loaded is not repeated.)
 void TickHostWorld() {
+    if (sSkippedNotice.exchange(false)) {
+        Notification::Emit({ .message = "Guest session: your save file was not changed (Network > Anchor > Keep This World "
+                                        "in My Save, if you want to keep it)" });
+    }
     static bool sPrimed = false;
     static bool sHostLoadedBefore = false;
     Anchor* anchor = Anchor::Instance;
@@ -2195,7 +2284,7 @@ void CollectHitObjects() {
     for (int i = 0; i < ctx->colACCount && sHitObjects.size() < 128; i++) {
         Collider* collider = ctx->colAC[i];
         if (collider == nullptr || collider->actor == nullptr || !(collider->acFlags & AC_HIT) ||
-            !IsBreakableCategory(collider->actor)) {
+            !IsSceneryId(collider->actor->id)) {
             continue;
         }
         ColliderInfo* info = HitElement(collider);
@@ -2287,6 +2376,12 @@ void ProcessWorldStage0() {
             sSceneryPending.erase(sSceneryPending.begin() + i); // a sign is never removed: it just was not cut here
             continue;
         }
+        if (actor->xzDistToPlayer <= kSceneryFarDistance && pending.frames >= kSceneryInjectFrames + 5) {
+            // The same hit did not break our copy: it goes anyway, with the sound of what it was, and is logged so that the
+            // kind that needs its own "recipe" shows up
+            CoopLog("scenery copy removed without breaking: actor=0x%X (needs a recipe?)", actor->id);
+            SoundSource_PlaySfxAtFixedWorldPos(gPlayState, &actor->world.pos, 20, BreakSfxFor(actor->id));
+        }
         if (actor->xzDistToPlayer > kSceneryFarDistance || pending.frames >= kSceneryInjectFrames + 5) {
             Actor_Kill(actor); // out of sight (collider not registered) or it does not break by hits: just remove it
             sStats.sceneryBroken++;
@@ -2341,7 +2436,7 @@ void OnWorldActorKilled(void* actorPtr) {
     if (hit != sHitObjects.end()) {
         dmg = hit->second;
     }
-    if (!IsSceneryId(actor->id) && !(IsBreakableCategory(actor) && hit != sHitObjects.end())) {
+    if (!IsSceneryId(actor->id)) {
         return;
     }
     if (gPlayState->transitionTrigger != TRANS_TRIGGER_OFF) {
@@ -2356,7 +2451,7 @@ void OnWorldActorSpawned(void* actorPtr) {
         return;
     }
     Actor* actor = static_cast<Actor*>(actorPtr);
-    if (actor == nullptr || !(IsSceneryId(actor->id) || IsBreakableCategory(actor)) || sSceneryDead.Empty()) {
+    if (actor == nullptr || !IsSceneryId(actor->id) || sSceneryDead.Empty()) {
         return;
     }
     std::lock_guard<std::recursive_mutex> lock(sMutex);
@@ -2368,6 +2463,77 @@ void OnWorldActorSpawned(void* actorPtr) {
 
 bool ShareWorldEnabled() {
     return WorldShareEnabled();
+}
+
+bool ShareWaterEnabled() {
+    return WorldShareEnabled() && CVarGetInteger(CVAR_REMOTE_ANCHOR("Coop.ShareWaterLevel"), 1) != 0;
+}
+
+bool PlayerBusyForWorldEvent() {
+    if (gPlayState == nullptr) {
+        return false;
+    }
+    Player* player = GET_PLAYER(gPlayState);
+    if (player == nullptr) {
+        return false;
+    }
+    if (player->stateFlags1 & (PLAYER_STATE1_TALKING | PLAYER_STATE1_IN_CUTSCENE | PLAYER_STATE1_DEAD)) {
+        return true;
+    }
+    return player->focusActor != nullptr &&
+           (player->focusActor->category == ACTORCAT_ENEMY || player->focusActor->category == ACTORCAT_BOSS);
+}
+
+void BeginGuestSession(int fileNum) {
+    if (CVarGetInteger(CVAR_REMOTE_ANCHOR("Coop.GuestSaveProtection"), 1) == 0 || fileNum < 0 || fileNum > 2) {
+        return;
+    }
+    sGuestFile = fileNum;
+    sCommitWrite = false;
+    sSkippedSaves = 0;
+    CoopLog("guest session on save file %d: the file on disk will not be written", fileNum + 1);
+}
+
+void EndGuestSession() {
+    if (sGuestFile.exchange(-1) >= 0) {
+        CoopLog("guest session ended (a save file was loaded)");
+    }
+    sCommitWrite = false;
+}
+
+bool GuestSessionActive() {
+    return sGuestFile.load() >= 0;
+}
+
+int GuestSkippedSaves() {
+    return sSkippedSaves.load();
+}
+
+// Called by the save manager (maybe on its worker thread): only atomics here.
+bool ShouldSkipSaveWrite(int fileNum) {
+    const int guest = sGuestFile.load();
+    if (guest < 0 || guest != fileNum) {
+        return false;
+    }
+    if (sCommitWrite.exchange(false)) {
+        sGuestFile = -1; // the player kept the world: this write goes through and the protection ends
+        return false;
+    }
+    sSkippedSaves++;
+    sSkippedNotice = true;
+    return true;
+}
+
+// The player asked to keep the host's world: back up what is on disk (the player's own save) and write once.
+void CommitGuestWorld() {
+    const int file = sGuestFile.load();
+    if (file < 0) {
+        return;
+    }
+    BackupSave(file);
+    sCommitWrite = true;
+    SaveManager::Instance->SaveFile(file);
+    Notification::Emit({ .message = "The host's world is now in your save (your previous one: Save/backup-coop)" });
 }
 
 void OnWorldSceneInit() {
@@ -2502,17 +2668,15 @@ void HandleRemoteMotion(const nlohmann::json& payload) {
     }
 
     std::lock_guard<std::recursive_mutex> lock(sMutex);
-    if (!sPuppetRoom || from != sOwnerId) {
-        return; // only the device that owns this room tells us where its mechanisms are
-    }
+    const bool fromOwner = sPuppetRoom && from == sOwnerId;
     const int64_t frame = static_cast<int64_t>(gPlayState->gameplayFrames);
     for (const auto& item : *list) {
-        if (!item.is_array() || item.size() != 16) {
+        if (!item.is_array() || item.size() != 17) {
             sStats.badPackets++;
             return;
         }
-        double v[16];
-        for (size_t i = 0; i < 16; i++) {
+        double v[17];
+        for (size_t i = 0; i < 17; i++) {
             if (!item[i].is_number()) {
                 sStats.badPackets++;
                 return;
@@ -2522,9 +2686,17 @@ void HandleRemoteMotion(const nlohmann::json& payload) {
         if (v[0] < 0 || v[0] > 0x7FFF) {
             continue;
         }
+        const bool claim = v[16] != 0; // the sender is standing on it: he leads it, not the owner of the room
         std::array<int32_t, 5> key = { static_cast<int32_t>(v[0]), static_cast<int32_t>(v[13]),
                                        static_cast<int32_t>(v[1]), static_cast<int32_t>(v[2]),
                                        static_cast<int32_t>(v[3]) };
+        auto existing = sMotionNews.find(key);
+        const bool haveFreshClaim =
+            existing != sMotionNews.end() && existing->second.claim && (frame + 1 - existing->second.frame) <= kMotionClaimHold;
+        const uint32_t freshFrom = haveFreshClaim ? existing->second.from : 0;
+        if (!AcceptMotionEntry(claim, fromOwner, haveFreshClaim, freshFrom, from)) {
+            continue;
+        }
         MotionNews& n = sMotionNews[key];
         n.x = static_cast<float>(v[4]);
         n.y = static_cast<float>(v[5]);
@@ -2536,8 +2708,12 @@ void HandleRemoteMotion(const nlohmann::json& payload) {
         n.frame = frame + 1;
         n.age = static_cast<int64_t>(v[14]);
         n.active = v[15] != 0;
+        n.claim = claim;
+        n.from = from;
     }
-    sLastStateFrame[from] = frame; // the owner is alive and simulating this room
+    if (fromOwner) {
+        sLastStateFrame[from] = frame; // the owner is alive and simulating this room
+    }
 }
 
 void HandleRemoteBomb(const nlohmann::json& payload) {

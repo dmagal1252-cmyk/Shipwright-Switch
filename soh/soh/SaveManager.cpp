@@ -22,6 +22,7 @@
 #include "Enhancements/randomizer/hint.h"
 #include "soh/Enhancements/randomizer/settings.h"
 #include "ResourceManagerHelpers.h"
+#include "soh/Network/Anchor/Coop.h"
 #include "soh/SohGui/SohGui.hpp"
 
 extern "C" {
@@ -1324,6 +1325,12 @@ void SaveManager::SaveFileThreaded(int fileNum, const SaveContext& saveContext, 
         sectionBlock["version"] = sectionVersion;
         currentJsonContext = &sectionBlock["data"];
         svi.func(saveContext, sectionID, false);
+    }
+
+    // Co-op guest session: the world of the host lives only in memory, the player's own save file stays as it was
+    if (Coop::ShouldSkipSaveWrite(fileNum)) {
+        SPDLOG_INFO("Save File skipped (co-op guest session) - fileNum: {}", fileNum);
+        return;
     }
 
     if (!WriteFileSafely(GetFileName(fileNum), saveBlock.dump(1))) {

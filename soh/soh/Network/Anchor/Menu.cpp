@@ -252,6 +252,27 @@ void AnchorMainMenu(WidgetInfo& info) {
                                          "already broken, chests opened, switches and quests. Flags your save had that "
                                          "the host's does not are replaced (a backup is made first and the number is "
                                          "shown). Off: flags are only added, never removed."));
+    UIWidgets::CVarCheckbox("Protect My Save While a Guest", CVAR_REMOTE_ANCHOR("Coop.GuestSaveProtection"),
+                            UIWidgets::CheckboxOptions()
+                                .Color(THEME_COLOR)
+                                .DefaultValue(true)
+                                .Tooltip("While you play in the host's world, your save file on disk is NOT written: close "
+                                         "the game and open it again and your own save is back. Use the button below if "
+                                         "you want to keep the host's world in your save."));
+    if (Coop::GuestSessionActive()) {
+        ImGui::TextWrapped("Guest session: you are in the host's world. Your save file is untouched (%d save(s) skipped).",
+                           Coop::GuestSkippedSaves());
+        if (ImGui::Button("Keep This World in My Save (backup first)", ImVec2(-1.0f, 0.0f))) {
+            Coop::CommitGuestWorld();
+        }
+    }
+    UIWidgets::CVarCheckbox("Share the Water Level", CVAR_REMOTE_ANCHOR("Coop.ShareWaterLevel"),
+                            UIWidgets::CheckboxOptions()
+                                .Color(THEME_COLOR)
+                                .DefaultValue(true)
+                                .Tooltip("Water Temple: the water level you pick with Zelda's Lullaby changes for the whole "
+                                         "team (the change waits while you are fighting or in a cutscene). Turn it off to "
+                                         "keep each player's own level. Needs 'Share Scenery & Bombs'."));
     UIWidgets::CVarCheckbox("Enemies Target Both Players (experimental)", CVAR_REMOTE_ANCHOR("Coop.EnemiesTargetBoth"),
                             UIWidgets::CheckboxOptions()
                                 .Color(THEME_COLOR)

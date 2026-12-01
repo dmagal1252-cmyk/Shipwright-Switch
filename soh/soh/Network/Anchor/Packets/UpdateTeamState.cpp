@@ -153,7 +153,7 @@ void Anchor::HandlePacket_UpdateTeamState(nlohmann::json payload) {
         gSaveContext.ship.quest = loadedData.ship.quest;
 
         for (int i = 0; i < 124; i++) {
-            if (i == SCENE_WATER_TEMPLE && !Coop::ShareWorldEnabled()) {
+            if (i == SCENE_WATER_TEMPLE && !Coop::ShareWaterEnabled()) {
                 // Keep water temple water level flags
                 u32 mask = (1 << 0x1C) | (1 << 0x1D) | (1 << 0x1E);
                 loadedData.sceneFlags[i].swch =
@@ -327,6 +327,9 @@ void Anchor::HandlePacket_UpdateTeamState(nlohmann::json payload) {
             // }
         }
 
+        if (adoptHostWorld) {
+            Coop::BeginGuestSession(gSaveContext.fileNum);
+        }
         Notification::Emit({
             .message = adoptHostWorld ? (droppedFlags > 0 ? "Entered the host's world (" + std::to_string(droppedFlags) +
                                                                 " flag(s) of your save were replaced; backup in Save/backup-coop)"
