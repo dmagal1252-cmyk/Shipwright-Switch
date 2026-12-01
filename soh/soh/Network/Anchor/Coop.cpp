@@ -535,6 +535,7 @@ bool SameInstance(int32_t otherLinkAge) {
 
 namespace {
 void ResetWorldState(); // scenery and bombs, further down
+bool WorldSyncActive();
 }
 
 void Reset() {
@@ -597,6 +598,13 @@ void OnLocalDamage(void* colliderPtr, void* infoPtr, float damage) {
     // arrows, bombs, magic, ...), which are the ones with the player alignment. Anything an enemy does (or any
     // scenery) is simulated on both devices already, so sharing it would double the damage.
     if (!(atCollider->atFlags & AT_TYPE_PLAYER) || IsCombatant(atCollider->actor)) {
+        return;
+    }
+
+    // A bomb / bombchu runs on every device (ours is announced to the partners, who spawn their own): each explosion
+    // hits the enemies it reaches on its own screen, so relaying that damage would count it twice.
+    if (atCollider->actor != nullptr && (atCollider->actor->id == ACTOR_EN_BOM || atCollider->actor->id == ACTOR_EN_BOM_CHU) &&
+        WorldSyncActive()) {
         return;
     }
 
@@ -1064,6 +1072,7 @@ void TickDeathWatch() {
 void TickHeartsButton(); // partner hearts, further down
 namespace {
 void TickWorld(); // scenery and bombs, further down
+void TickHostWorld();
 }
 
 void OnFrame() {
@@ -1081,6 +1090,7 @@ void OnFrame() {
     TickQuestFlags();
     TickHealing();
     TickHeartsButton();
+    TickHostWorld();
     TickWorld();
 }
 
@@ -1376,17 +1386,6 @@ void HandleRemoteDefeated(const nlohmann::json& payload) {
 
 namespace {
 
-struct SceneryKey {
-    int32_t scene = -1;
-    int32_t actorId = -1;
-    int32_t x = 0, y = 0, z = 0; // home position of the actor, rounded (identical on every device for the same actor)
-};
-
-struct DeadScenery {
-    SceneryKey key;
-    int64_t sinceMs = 0;
-};
-
 struct PendingScenery {
     SceneryKey key;
     int frames = 0;
@@ -1398,22 +1397,6 @@ struct GhostRequest {
     int16_t rotY = 0;
     float speed = 0, velY = 0;
     int16_t timer = 0;
-};
-
-struct TrackedBomb {
-    bool heldByUs = false;
-    bool announced = false;
-};
-
-// Push blocks and torches: what the partners told us, kept for a while so a block / torch that was not loaded here
-// (or not moved yet) is brought up to date when it is. `seq` grows with each news item: an actor applies each only once.
-struct ObjectNews {
-    int32_t kind = 0; // 0 push block, 1 torch
-    int32_t scene = -1;
-    int32_t ix = 0, iy = 0, iz = 0; // where the object spawned: its identity
-    int32_t a = 0, b = 0, c = 0;
-    int64_t sinceMs = 0;
-    int64_t seq = 0;
 };
 
 struct TrackedBlock {
@@ -1447,18 +1430,19 @@ struct TrackedTorch {
 
 constexpr int64_t kSceneryMemoryMs = 45000; // a partner's break is remembered this long for copies not loaded yet
 constexpr size_t kMaxSceneryMemory = 1024;
+constexpr int64_t kObjectMemoryMs = 600000; // a partner's push / torch news is kept 10 minutes
+constexpr size_t kMaxObjectNews = 256;
 constexpr size_t kMaxGhostRequests = 8;
-constexpr int kSceneryTolerance = 3;          // units: positions of the same actor on two devices may differ by rounding
 constexpr int kSceneryInjectFrames = 20;      // frames spent trying to break the copy through its collider
 constexpr float kSceneryFarDistance = 650.0f; // beyond this its collider is not registered: just remove it
 
-std::vector<DeadScenery> sSceneryDead;
+SceneryMemory sSceneryDead(kSceneryMemoryMs, kMaxSceneryMemory);
 std::vector<PendingScenery> sSceneryPending;
 std::vector<GhostRequest> sGhostRequests;
 std::set<Actor*> sGhostBombs; // bombs we spawned for a partner: never announced back
-std::map<Actor*, TrackedBomb> sBombs;
-std::vector<ObjectNews> sObjectNews;
-int64_t sObjectSeq = 0;
+std::map<Actor*, BombTrack> sBombs;
+ObjectNewsStore sObjectNews(kObjectMemoryMs, kMaxObjectNews);
+int sMotionPackets = 0;
 std::map<Actor*, TrackedBlock> sBlocks;
 std::map<Actor*, TrackedTorch> sTorches;
 std::map<Actor*, MotionTrack> sMotion;
@@ -1468,20 +1452,18 @@ constexpr int kMotionSendEveryFrames = 4;   // 5 packets per second
 constexpr int kMotionActiveFrames = 40;     // a mechanism that moved this recently is sent
 constexpr size_t kMaxMotionEntries = 64;
 constexpr float kMotionSnapEpsilon = 0.5f;  // closer than this: leave it alone
-constexpr int64_t kObjectMemoryMs = 600000; // a partner's push / torch news is kept 10 minutes
-constexpr size_t kMaxObjectNews = 256;
-constexpr int kObjectTolerance = 3;
 constexpr int kBlockMoveEpsilon = 2;
+constexpr int kMotionIdleEvery = 10;        // every 10th packet also carries the mechanisms that are standing still
 std::set<Actor*> sKusaIntact; // grass seen not cut at the last check (to notice the cut stump)
 
 void ResetWorldState() {
-    sSceneryDead.clear();
+    sSceneryDead.Clear();
     sSceneryPending.clear();
     sGhostRequests.clear();
     sGhostBombs.clear();
     sBombs.clear();
     sKusaIntact.clear();
-    sObjectNews.clear();
+    sObjectNews.Clear();
     sBlocks.clear();
     sTorches.clear();
     sMotion.clear();
@@ -1525,32 +1507,12 @@ SceneryKey SceneryKeyOf(const Actor* actor) {
     return key;
 }
 
-bool SceneryMatches(const SceneryKey& a, const SceneryKey& b) {
-    return a.scene == b.scene && a.actorId == b.actorId && std::abs(a.x - b.x) <= kSceneryTolerance &&
-           std::abs(a.y - b.y) <= kSceneryTolerance && std::abs(a.z - b.z) <= kSceneryTolerance;
-}
-
-void ExpireSceneryMemory() {
-    const int64_t now = NowMs();
-    sSceneryDead.erase(std::remove_if(sSceneryDead.begin(), sSceneryDead.end(),
-                                      [now](const DeadScenery& d) { return now - d.sinceMs > kSceneryMemoryMs; }),
-                       sSceneryDead.end());
-}
-
 bool SceneryIsDead(const SceneryKey& key) {
-    for (const DeadScenery& d : sSceneryDead) {
-        if (SceneryMatches(d.key, key)) {
-            return true;
-        }
-    }
-    return false;
+    return sSceneryDead.IsDead(key);
 }
 
 void SceneryMarkDead(const SceneryKey& key) {
-    if (sSceneryDead.size() >= kMaxSceneryMemory) {
-        sSceneryDead.erase(sSceneryDead.begin());
-    }
-    sSceneryDead.push_back({ key, NowMs() });
+    sSceneryDead.Mark(key, NowMs());
 }
 
 Actor* FindSceneryActor(const SceneryKey& key) {
@@ -1615,7 +1577,7 @@ void SendBomb(const Actor* bomb, int32_t timer) {
 // Bombs our Link throws or places, and bombchus he launches. A bomb is announced the moment it leaves his hands.
 void TickBombs() {
     Player* player = GET_PLAYER(gPlayState);
-    std::map<Actor*, TrackedBomb> next;
+    std::map<Actor*, BombTrack> next;
     std::set<Actor*> ghostsSeen;
     const bool inBowlingAlley = gPlayState->sceneNum == SCENE_BOMBCHU_BOWLING_ALLEY;
 
@@ -1630,24 +1592,19 @@ void TickBombs() {
         }
 
         if (actor->id == ACTOR_EN_BOM && actor->params == BOMB_BODY) {
-            TrackedBomb tracked;
+            BombTrack tracked;
             auto it = sBombs.find(actor);
             if (it != sBombs.end()) {
                 tracked = it->second;
             }
             const bool held = player != nullptr && actor->parent == &player->actor;
-            if (held) {
-                tracked.heldByUs = true;
-            } else if (tracked.heldByUs && !tracked.announced) {
-                tracked.announced = true;
-                const int32_t timer = reinterpret_cast<EnBom*>(actor)->timer;
-                if (timer >= 8) { // about to blow up: the partner would only see a flash
-                    SendBomb(actor, timer);
-                }
+            const int32_t timer = reinterpret_cast<EnBom*>(actor)->timer;
+            if (BombObserve(tracked, held, timer)) {
+                SendBomb(actor, timer);
             }
             next[actor] = tracked;
         } else if (actor->id == ACTOR_EN_BOM_CHU) {
-            TrackedBomb tracked;
+            BombTrack tracked;
             auto it = sBombs.find(actor);
             if (it != sBombs.end()) {
                 tracked = it->second;
@@ -1666,15 +1623,7 @@ void TickBombs() {
 }
 
 const ObjectNews* LatestNews(int32_t kind, int32_t ix, int32_t iy, int32_t iz) {
-    const ObjectNews* best = nullptr;
-    for (const ObjectNews& n : sObjectNews) {
-        if (n.kind == kind && n.scene == gPlayState->sceneNum && std::abs(n.ix - ix) <= kObjectTolerance &&
-            std::abs(n.iy - iy) <= kObjectTolerance && std::abs(n.iz - iz) <= kObjectTolerance &&
-            (best == nullptr || n.seq > best->seq)) {
-            best = &n;
-        }
-    }
-    return best;
+    return sObjectNews.Latest(kind, gPlayState->sceneNum, ix, iy, iz);
 }
 
 // Push blocks: a block that stopped somewhere new is announced (its final place, not the push); news from a partner is
@@ -1766,10 +1715,7 @@ void TickTorches() {
         if (news != nullptr && news->seq > tracked.appliedSeq) {
             tracked.appliedSeq = news->seq;
             if (torch->litTimer == 0) {
-                int32_t timer = news->a;
-                if (timer > 0) {
-                    timer -= static_cast<int32_t>((nowMs - news->sinceMs) / 50); // 20 game frames per second
-                }
+                const int32_t timer = TorchTimerAfterDelay(news->a, nowMs - news->sinceMs);
                 if (timer != 0) {
                     torch->litTimer = static_cast<int16_t>(timer);
                     CoopLog("torch (%d,%d,%d) lit like the partner's (timer %d)", tracked.ix, tracked.iy, tracked.iz,
@@ -1827,8 +1773,15 @@ void TickMotion() {
         sMotionNews.clear();
     }
     const int64_t frame = static_cast<int64_t>(gPlayState->gameplayFrames);
+    // Some scenes keep their mechanisms local on purpose (the water level drives the Water Temple's platforms, Ganon's
+    // tower collapse is on a timer), and nothing is pulled while a cutscene runs here.
+    if (MotionSceneIsLocal(gPlayState->sceneNum, SCENE_WATER_TEMPLE, SCENE_GANONS_TOWER_COLLAPSE_EXTERIOR,
+                           SCENE_GANONS_TOWER_COLLAPSE_INTERIOR)) {
+        sMotion.clear();
+        return;
+    }
     const bool owner = sWasOwner && !sPuppetRoom;
-    const bool follower = sPuppetRoom && SyncPositionsEnabled();
+    const bool follower = sPuppetRoom && SyncPositionsEnabled() && gPlayState->csCtx.state == CS_STATE_IDLE;
     nlohmann::json entries = nlohmann::json::array();
     std::map<Actor*, MotionTrack> next;
 
@@ -1883,7 +1836,8 @@ void TickMotion() {
                         track.movedFrame = frame; // we moved it: it counts as moving for the next frame's comparison
                     }
                 }
-            } else if (owner && frame - track.movedFrame <= kMotionActiveFrames && entries.size() < kMaxMotionEntries) {
+            } else if (owner && entries.size() < kMaxMotionEntries &&
+                       SendMechanism(frame, track.movedFrame, kMotionActiveFrames, sMotionPackets, kMotionIdleEvery)) {
                 entries.push_back(nlohmann::json::array(
                     { actor->id, track.ix, track.iy, track.iz, Json::Round1(actor->world.pos.x), Json::Round1(actor->world.pos.y),
                       Json::Round1(actor->world.pos.z), actor->world.rot.x, actor->world.rot.y, actor->world.rot.z,
@@ -1901,7 +1855,33 @@ void TickMotion() {
     if (owner && !entries.empty() && (++sMotionTick % kMotionSendEveryFrames) == 0) {
         Anchor::Instance->SendPacket_WorldMotion(gPlayState->sceneNum, gPlayState->roomCtx.curRoom.num, entries);
         sStats.motionSent++;
+        sMotionPackets++;
     }
+}
+
+// A guest that loaded its save before the host loaded its own got a stale world (or none): when the host's save becomes
+// loaded, ask for the host's world again. (The request made when the guest itself loaded is not repeated.)
+void TickHostWorld() {
+    static bool sPrimed = false;
+    static bool sHostLoadedBefore = false;
+    Anchor* anchor = Anchor::Instance;
+    if (anchor == nullptr || !anchor->isConnected || !anchor->IsSaveLoaded() || !anchor->IsWorldGuest()) {
+        sPrimed = false;
+        sHostLoadedBefore = false;
+        return;
+    }
+    bool hostLoaded = false;
+    for (const auto& [id, client] : anchor->clients) {
+        if (!client.self && client.online && client.isWorldHost && client.isSaveLoaded) {
+            hostLoaded = true;
+        }
+    }
+    if (sPrimed && hostLoaded && !sHostLoadedBefore) {
+        CoopLog("the host just loaded its save: asking for its world");
+        anchor->SendPacket_RequestTeamState();
+    }
+    sPrimed = true;
+    sHostLoadedBefore = hostLoaded;
 }
 
 void TickWorld() {
@@ -1917,13 +1897,8 @@ void TickWorld() {
         sMotionNews.clear();
         return;
     }
-    ExpireSceneryMemory();
-    {
-        const int64_t now = NowMs();
-        sObjectNews.erase(std::remove_if(sObjectNews.begin(), sObjectNews.end(),
-                                         [now](const ObjectNews& n) { return now - n.sinceMs > kObjectMemoryMs; }),
-                          sObjectNews.end());
-    }
+    sSceneryDead.Expire(NowMs());
+    sObjectNews.Expire(NowMs());
     TickGrassStumps();
     TickBombs();
     TickPushBlocks();
@@ -2042,7 +2017,7 @@ void OnWorldActorSpawned(void* actorPtr) {
         return;
     }
     Actor* actor = static_cast<Actor*>(actorPtr);
-    if (actor == nullptr || !IsSceneryId(actor->id) || sSceneryDead.empty()) {
+    if (actor == nullptr || !IsSceneryId(actor->id) || sSceneryDead.Empty()) {
         return;
     }
     std::lock_guard<std::recursive_mutex> lock(sMutex);
@@ -2138,12 +2113,7 @@ void HandleRemoteObject(const nlohmann::json& payload) {
     news.a = static_cast<int32_t>(a);
     news.b = static_cast<int32_t>(b);
     news.c = static_cast<int32_t>(c);
-    news.sinceMs = NowMs();
-    news.seq = ++sObjectSeq;
-    if (sObjectNews.size() >= kMaxObjectNews) {
-        sObjectNews.erase(sObjectNews.begin());
-    }
-    sObjectNews.push_back(news);
+    sObjectNews.Add(news, NowMs());
     sStats.objectsIn++;
     CoopLog("recv %s (%d,%d,%d) %s", kind == 0 ? "push block" : "torch", news.ix, news.iy, news.iz,
             kind == 0 ? "stopped at a new place" : "lit");
@@ -2243,7 +2213,7 @@ void HandleRemoteBomb(const nlohmann::json& payload) {
     req.rotY = static_cast<int16_t>(rotY);
     req.speed = static_cast<float>(speed) / 100.0f;
     req.velY = static_cast<float>(velY) / 100.0f;
-    req.timer = static_cast<int16_t>(std::max<int64_t>(6, timer - 3)); // a few frames went by on the way
+    req.timer = static_cast<int16_t>(GhostBombFuse(static_cast<int32_t>(timer))); // a few frames went by on the way
     sGhostRequests.push_back(req);
     CoopLog("recv %s at (%d,%d,%d) fuse=%d -> spawning it here", actorId == ACTOR_EN_BOM ? "bomb" : "bombchu",
             static_cast<int>(x), static_cast<int>(y), static_cast<int>(z), static_cast<int>(timer));

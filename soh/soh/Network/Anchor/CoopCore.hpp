@@ -920,4 +920,189 @@ inline bool PreferRemoteTarget(float distLocalSq, float distRemoteSq, float bias
     return distRemoteSq < distLocalSq * bias * bias;
 }
 
+// MARK: - World events: scenery, push blocks, torches, bombs, mechanisms
+
+// Identity of a piece of scenery: scene + actor id + where it spawned. The same actor can differ by a unit or two between
+// devices (float rounding), so identities are compared with a small tolerance.
+struct SceneryKey {
+    int32_t scene = -1;
+    int32_t actorId = -1;
+    int32_t x = 0, y = 0, z = 0;
+};
+
+constexpr int kSceneryTolerance = 3;
+
+inline bool SceneryMatches(const SceneryKey& a, const SceneryKey& b, int tolerance = kSceneryTolerance) {
+    auto within = [tolerance](int32_t p, int32_t q) { return (p > q ? p - q : q - p) <= tolerance; };
+    return a.scene == b.scene && a.actorId == b.actorId && within(a.x, b.x) && within(a.y, b.y) && within(a.z, b.z);
+}
+
+// What the partners broke, remembered for a while so copies that were not loaded yet (or that a spawner brings back) are
+// removed when they appear. Bounded in size and in time.
+class SceneryMemory {
+  public:
+    SceneryMemory(int64_t keepMs, size_t capacity) : keepMs(keepMs), capacity(capacity) {}
+
+    bool IsDead(const SceneryKey& key) const {
+        for (const Entry& e : entries) {
+            if (SceneryMatches(e.key, key)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void Mark(const SceneryKey& key, int64_t nowMs) {
+        if (entries.size() >= capacity) {
+            entries.erase(entries.begin());
+        }
+        entries.push_back({ key, nowMs });
+    }
+
+    void Expire(int64_t nowMs) {
+        entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                     [&](const Entry& e) { return nowMs - e.sinceMs > keepMs; }),
+                      entries.end());
+    }
+
+    void Clear() {
+        entries.clear();
+    }
+    bool Empty() const {
+        return entries.empty();
+    }
+    size_t Size() const {
+        return entries.size();
+    }
+
+  private:
+    struct Entry {
+        SceneryKey key;
+        int64_t sinceMs = 0;
+    };
+    int64_t keepMs;
+    size_t capacity;
+    std::vector<Entry> entries;
+};
+
+// News about a push block (kind 0: it stopped at (a, b, c)) or a torch (kind 1: lit with timer a), identified by where the
+// object spawned. Every device keeps what it hears, so the memory never depends on one player staying in the room.
+struct ObjectNews {
+    int32_t kind = 0;
+    int32_t scene = -1;
+    int32_t ix = 0, iy = 0, iz = 0;
+    int32_t a = 0, b = 0, c = 0;
+    int64_t sinceMs = 0;
+    int64_t seq = 0;
+};
+
+constexpr int kObjectTolerance = 3;
+
+class ObjectNewsStore {
+  public:
+    ObjectNewsStore(int64_t keepMs, size_t capacity) : keepMs(keepMs), capacity(capacity) {}
+
+    // Returns the sequence number given to the news.
+    int64_t Add(ObjectNews news, int64_t nowMs) {
+        news.sinceMs = nowMs;
+        news.seq = ++lastSeq;
+        // a newer news about the same object replaces the older one
+        for (size_t i = 0; i < items.size(); i++) {
+            if (items[i].kind == news.kind && items[i].scene == news.scene && Near(items[i], news.ix, news.iy, news.iz)) {
+                items.erase(items.begin() + i);
+                break;
+            }
+        }
+        if (items.size() >= capacity) {
+            items.erase(items.begin());
+        }
+        items.push_back(news);
+        return news.seq;
+    }
+
+    const ObjectNews* Latest(int32_t kind, int32_t scene, int32_t ix, int32_t iy, int32_t iz) const {
+        const ObjectNews* best = nullptr;
+        for (const ObjectNews& n : items) {
+            if (n.kind == kind && n.scene == scene && Near(n, ix, iy, iz) && (best == nullptr || n.seq > best->seq)) {
+                best = &n;
+            }
+        }
+        return best;
+    }
+
+    void Expire(int64_t nowMs) {
+        items.erase(std::remove_if(items.begin(), items.end(), [&](const ObjectNews& n) { return nowMs - n.sinceMs > keepMs; }),
+                    items.end());
+    }
+
+    void Clear() {
+        items.clear();
+    }
+    size_t Size() const {
+        return items.size();
+    }
+
+  private:
+    static bool Near(const ObjectNews& n, int32_t ix, int32_t iy, int32_t iz) {
+        auto within = [](int32_t p, int32_t q) { return (p > q ? p - q : q - p) <= kObjectTolerance; };
+        return within(n.ix, ix) && within(n.iy, iy) && within(n.iz, iz);
+    }
+    int64_t keepMs;
+    size_t capacity;
+    int64_t lastSeq = 0;
+    std::vector<ObjectNews> items;
+};
+
+// A torch lit by a partner: -1 stays -1 (lit for good), a timer loses the 20 game frames per second that went by.
+// Returns 0 when nothing is left to light.
+inline int32_t TorchTimerAfterDelay(int32_t timer, int64_t elapsedMs) {
+    if (timer > 0) {
+        timer -= static_cast<int32_t>(elapsedMs / 50);
+        return timer > 0 ? timer : 0;
+    }
+    return timer;
+}
+
+// A bomb is announced the moment it leaves our Link's hands: seen held, then not held any more, once.
+struct BombTrack {
+    bool heldByUs = false;
+    bool announced = false;
+};
+
+constexpr int32_t kMinAnnouncedFuse = 8; // a bomb about to blow up would only be a flash for the partner
+
+inline bool BombObserve(BombTrack& track, bool heldByUs, int32_t fuseLeft) {
+    if (heldByUs) {
+        track.heldByUs = true;
+        return false;
+    }
+    if (track.heldByUs && !track.announced) {
+        track.announced = true;
+        return fuseLeft >= kMinAnnouncedFuse;
+    }
+    return false;
+}
+
+// The fuse a partner's bomb gets here: a few frames went by on the way, never less than a short fuse.
+inline int32_t GhostBombFuse(int32_t fuseWhenThrown) {
+    return fuseWhenThrown - 3 > 6 ? fuseWhenThrown - 3 : 6;
+}
+
+// Mechanisms (platforms, fans, guillotines...) are not synced in the scenes where the game wants them local.
+inline bool MotionSceneIsLocal(int32_t scene, int32_t waterTemple, int32_t collapseExterior, int32_t collapseInterior) {
+    return scene == waterTemple || scene == collapseExterior || scene == collapseInterior;
+}
+
+// Which mechanisms the owner sends in a packet: the ones that moved lately, and (every `idleEvery` packets) the ones that
+// ever moved, so a mechanism a follower moved on its own is brought back in line.
+inline bool SendMechanism(int64_t frame, int64_t movedFrame, int activeFrames, int64_t packetNumber, int idleEvery) {
+    if (movedFrame <= -1000) {
+        return false; // never seen moving
+    }
+    if (frame - movedFrame <= activeFrames) {
+        return true;
+    }
+    return idleEvery > 0 && (packetNumber % idleEvery) == 0;
+}
+
 } // namespace CoopCore
