@@ -1,0 +1,12 @@
+// GERADO por tools/gen_boss_table.py: cabecalhos dos chefes (incluir DENTRO do extern "C" de Coop.cpp)
+#include "src/overlays/actors/ovl_Boss_Goma/z_boss_goma.h"
+#include "src/overlays/actors/ovl_Boss_Dodongo/z_boss_dodongo.h"
+#include "src/overlays/actors/ovl_Boss_Va/z_boss_va.h"
+#include "src/overlays/actors/ovl_Boss_Fd/z_boss_fd.h"
+#include "src/overlays/actors/ovl_Boss_Fd2/z_boss_fd2.h"
+#include "src/overlays/actors/ovl_Boss_Mo/z_boss_mo.h"
+#include "src/overlays/actors/ovl_Boss_Sst/z_boss_sst.h"
+#include "src/overlays/actors/ovl_Boss_Tw/z_boss_tw.h"
+#include "src/overlays/actors/ovl_Boss_Ganondrof/z_boss_ganondrof.h"
+#include "src/overlays/actors/ovl_Boss_Ganon/z_boss_ganon.h"
+#include "src/overlays/actors/ovl_Boss_Ganon2/z_boss_ganon2.h"

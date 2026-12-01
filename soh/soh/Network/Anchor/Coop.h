@@ -53,6 +53,8 @@ bool PlayerBusyForWorldEvent();      // our Link is talking / in a cutscene / de
 // Guest save protection: while the world of the host is adopted, the save file on disk is not written (the host's world is
 // only in memory); closing the game gives the player's own save back. CommitGuestWorld() keeps the adopted world once.
 void BeginGuestSession(int fileNum);
+void NoteGuestDroppedFlags(int count); // how many flags of the player's save are not in the host's world
+int GuestDroppedFlags();
 void EndGuestSession();
 bool GuestSessionActive();
 int GuestSkippedSaves();
@@ -63,6 +65,7 @@ void OnWorldSceneInit();               // a scene is loading: forget which room 
 void HandleRemoteScenery(const nlohmann::json& payload);
 void HandleRemoteBomb(const nlohmann::json& payload);
 void HandleRemoteObject(const nlohmann::json& payload); // push block moved / torch lit
+void HandleRemoteBossPhase(const nlohmann::json& payload); // the owner's boss changed phase
 void HandleRemoteMotion(const nlohmann::json& payload); // owner's moving / spinning mechanisms
 void OnFrame(); // once per frame: bottle contents and healing that the game does not report by itself
 void DrawPartnerHearts(); // end of the world drawing: partners' hearts while the "show hearts" button is held

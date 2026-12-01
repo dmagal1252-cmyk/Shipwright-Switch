@@ -260,9 +260,10 @@ void AnchorMainMenu(WidgetInfo& info) {
                                          "the game and open it again and your own save is back. Use the button below if "
                                          "you want to keep the host's world in your save."));
     if (Coop::GuestSessionActive()) {
-        ImGui::TextWrapped("Guest session: you are in the host's world. Your save file is untouched (%d save(s) skipped).",
-                           Coop::GuestSkippedSaves());
-        if (ImGui::Button("Keep This World in My Save (backup first)", ImVec2(-1.0f, 0.0f))) {
+        ImGui::TextWrapped("Guest session: you are in the host's world. Your save file is untouched (%d save(s) skipped). "
+                           "%d flag(s) of your save are not in the host's world.",
+                           Coop::GuestSkippedSaves(), Coop::GuestDroppedFlags());
+        if (ImGui::Button("Keep This World (in an empty file if there is one)", ImVec2(-1.0f, 0.0f))) {
             Coop::CommitGuestWorld();
         }
     }
@@ -314,7 +315,10 @@ void AnchorMainMenu(WidgetInfo& info) {
                     coopStats.killsReceived, coopStats.killsDone, coopStats.killsForced, coopStats.killsGaveUp);
         ImGui::Text("Scenery: broken here %u, reported by partners %u, applied %u, removed on spawn %u", coopStats.sceneryOut,
                     coopStats.sceneryIn, coopStats.sceneryBroken, coopStats.sceneryRemoved);
-        ImGui::Text("Bombs: thrown here %u, partners' bombs spawned here %u", coopStats.bombsOut, coopStats.bombsIn);
+        ImGui::Text("Bombs: thrown here %u, partners' bombs spawned here %u, grabbed by two at once %u", coopStats.bombsOut,
+                    coopStats.bombsIn, coopStats.bombDisputes);
+        ImGui::Text("Boss phase: sent %u, received %u, our copy out of step %u time(s) (details in coop-log.txt)",
+                    coopStats.bossPhaseSent, coopStats.bossPhaseReceived, coopStats.bossPhaseOutOfStep);
         ImGui::Text("Push blocks / torches: announced here %u, reported by partners %u", coopStats.objectsOut,
                     coopStats.objectsIn);
         ImGui::Text("Moving mechanisms: packets sent %u, received %u, pulled into place %u (%u were far off), phase fixed %u",

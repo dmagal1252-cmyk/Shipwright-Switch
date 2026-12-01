@@ -39,11 +39,16 @@ extern "C" {
 #include "textures/parameter_static/parameter_static.h"
 #include "src/overlays/actors/ovl_En_Bom/z_en_bom.h"
 #include "src/overlays/actors/ovl_En_Kanban/z_en_kanban.h"
+#include "BossActionIncludes.inc"
+void Player_DetachHeldActor(PlayState* play, Player* player);
 #include "src/overlays/actors/ovl_Obj_Oshihiki/z_obj_oshihiki.h"
 #include "src/overlays/actors/ovl_Obj_Syokudai/z_obj_syokudai.h"
 extern PlayState* gPlayState;
 extern Actor* gCoopUpdatingActor; // defined in z_actor.c: the actor whose own update is running
 }
+
+// Boss action table, generated from the boss sources by tools/gen_boss_table.py
+#include "BossActions.inc"
 
 // The drawing code lives OUTSIDE every namespace on purpose: OPEN_DISPS / CLOSE_DISPS declare
 // FrameInterpolation_RecordOpenChild / RecordCloseChild at block scope, and inside a namespace that would declare
@@ -66,6 +71,7 @@ std::atomic<int> sGuestFile{ -1 };   // save slot whose file is protected (guest
 std::atomic<bool> sCommitWrite{ false }; // the next write of that file is allowed (the player asked to keep the world)
 std::atomic<bool> sSkippedNotice{ false };
 std::atomic<int> sSkippedSaves{ 0 };
+std::atomic<int> sGuestDropped{ 0 };
 std::map<Actor*, int64_t> sRemoteRuntime; // enemies created while playing that the PARTNER hit / killed here (exact copy)
 DeadKeySet sAnnounced;  // defeats already communicated (sent or received) for the current incarnation of the enemy
 DeadKeySet sRemoteDead; // defeats the partner reported for enemies that are not loaded here (yet)
@@ -1561,6 +1567,23 @@ constexpr int kBlockMoveEpsilon = 2;
 constexpr int kMotionIdleEvery = 10;        // every 10th packet also carries the mechanisms that are standing still
 std::set<Actor*> sKusaIntact; // grass seen not cut at the last check (to notice the cut stump)
 std::set<Actor*> sKanbanIntact;
+
+// Boss phases: what the owner says about each boss (by actor id and index), and what we noticed about our copies
+struct BossPhaseNews {
+    int action = -1;
+    int64_t frame = 0;
+};
+struct BossTrack {
+    int lastSent = -2;
+    int64_t lastSendFrame = -1000;
+    int lastSeen = -2;        // phase of our copy at the last check
+    int64_t outOfStepSinceMs = 0;
+    bool outOfStepLogged = false;
+};
+std::map<std::array<int32_t, 2>, BossPhaseNews> sBossNews; // (actor id, index) -> the owner's phase
+std::map<Actor*, BossTrack> sBossTracks;
+constexpr int kBossBeaconEveryFrames = 40; // the owner repeats its phase every 2 s even if it did not change
+constexpr int64_t kBossOutOfStepMs = 2000;
 constexpr int kKanbanSign = 0; // ENKANBAN_SIGN, an enum local to z_en_kanban.c (the first value)
 std::map<Actor*, uint32_t> sHitObjects; // scenery / background actors our attacks hit last frame -> the damage type
 struct BombHold {
@@ -1578,6 +1601,8 @@ void ResetWorldState() {
     sKusaIntact.clear();
     sKanbanIntact.clear();
     sBombHeldBy.clear();
+    sBossNews.clear();
+    sBossTracks.clear();
     sObjectNews.Clear();
     sBlocks.clear();
     sTorches.clear();
@@ -2183,6 +2208,71 @@ void TickHostWorld() {
     sHostLoadedBefore = hostLoaded;
 }
 
+// Boss phases (for now only measured, nothing is forced): the owner of the room tells the phase of each boss when it changes
+// and every 2 s; our copy compares and logs how long it stays in another phase. This is the data that tells which bosses
+// and which phases really diverge, before anything is corrected.
+void TickBossPhase() {
+    const bool owner = sWasOwner && !sPuppetRoom;
+    const bool follower = sPuppetRoom;
+    const int64_t frame = static_cast<int64_t>(gPlayState->gameplayFrames);
+    std::map<Actor*, BossTrack> next;
+    for (Actor* actor = gPlayState->actorCtx.actorLists[ACTORCAT_BOSS].head; actor != nullptr; actor = actor->next) {
+        const int index = GetActorListIndex(actor);
+        if (actor->update == nullptr || actor->init != nullptr || index < 0) {
+            continue;
+        }
+        const int action = BossActionIndex(actor);
+        if (action < 0) {
+            continue;
+        }
+        BossTrack track;
+        auto it = sBossTracks.find(actor);
+        if (it != sBossTracks.end()) {
+            track = it->second;
+        }
+        if (track.lastSeen != action) {
+            track.lastSeen = action;
+            CoopLog("boss %s phase -> %s (#%d)", KeyLabel(MakeKey(actor)).c_str(), BossActionName(actor->id, action),
+                    action);
+        }
+        if (owner) {
+            if (action != track.lastSent || frame - track.lastSendFrame >= kBossBeaconEveryFrames) {
+                Anchor::Instance->SendPacket_BossPhase(gPlayState->sceneNum, gPlayState->roomCtx.curRoom.num, actor->id,
+                                                       index, action, actor->colChkInfo.health);
+                sStats.bossPhaseSent++;
+                track.lastSent = action;
+                track.lastSendFrame = frame;
+            }
+        } else if (follower) {
+            auto news = sBossNews.find({ actor->id, index });
+            if (news != sBossNews.end() && frame - news->second.frame <= kBossBeaconEveryFrames * 3) {
+                const int64_t now = NowMs();
+                if (news->second.action != action) {
+                    if (track.outOfStepSinceMs == 0) {
+                        track.outOfStepSinceMs = now;
+                    } else if (!track.outOfStepLogged && now - track.outOfStepSinceMs >= kBossOutOfStepMs) {
+                        track.outOfStepLogged = true;
+                        sStats.bossPhaseOutOfStep++;
+                        CoopLog("boss %s: our copy is in %s, the owner's in %s (for %d ms)",
+                                KeyLabel(MakeKey(actor)).c_str(), BossActionName(actor->id, action),
+                                BossActionName(actor->id, news->second.action),
+                                static_cast<int>(now - track.outOfStepSinceMs));
+                    }
+                } else {
+                    if (track.outOfStepLogged) {
+                        CoopLog("boss %s: our copy is back in step with the owner's (%s)", KeyLabel(MakeKey(actor)).c_str(),
+                                BossActionName(actor->id, action));
+                    }
+                    track.outOfStepSinceMs = 0;
+                    track.outOfStepLogged = false;
+                }
+            }
+        }
+        next[actor] = track;
+    }
+    sBossTracks.swap(next);
+}
+
 void TickWorld() {
     if (!WorldSyncActive()) {
         sSceneryPending.clear();
@@ -2192,6 +2282,8 @@ void TickWorld() {
         sKusaIntact.clear();
     sKanbanIntact.clear();
     sBombHeldBy.clear();
+    sBossNews.clear();
+    sBossTracks.clear();
         sBlocks.clear();
         sTorches.clear();
         sMotion.clear();
@@ -2215,6 +2307,7 @@ void TickWorld() {
     }
     TickGrassStumps();
     TickKanban();
+    TickBossPhase();
     TickBombs();
     TickPushBlocks();
     TickTorches();
@@ -2328,6 +2421,24 @@ void ProcessWorldStage0() {
             }
         }
         if (req.mode == 2) {
+            // Both of us grabbed the same bomb before hearing about the other: the lowest client id keeps it
+            Player* me = GET_PLAYER(gPlayState);
+            if (known != nullptr && me != nullptr && known->parent == &me->actor) {
+                sStats.bombDisputes++;
+                if (ClaimWins(req.from, Anchor::Instance->ownClientId)) {
+                    Player_DetachHeldActor(gPlayState, me); // our Link lets go, as if it were taken from his hands
+                    auto track = sBombs.find(known);
+                    if (track != sBombs.end()) {
+                        track->second.heldByUs = false; // not a throw: nothing to announce
+                    }
+                    sBombHeldBy[req.netId] = { req.from, NowMs() };
+                    CoopLog("bomb #%X: both grabbed it, the partner (lower id) keeps it: ours let go",
+                            static_cast<unsigned>(req.netId));
+                } else {
+                    CoopLog("bomb #%X: both grabbed it, we (lower id) keep it", static_cast<unsigned>(req.netId));
+                }
+                continue;
+            }
             // A partner picked a bomb up: our copy follows his hand until he throws it. A bomb he has just taken out of
             // his bag has no copy here yet: it is created now, in his hand.
             if (known == nullptr) {
@@ -2501,6 +2612,14 @@ void EndGuestSession() {
     sCommitWrite = false;
 }
 
+void NoteGuestDroppedFlags(int count) {
+    sGuestDropped = count;
+}
+
+int GuestDroppedFlags() {
+    return sGuestDropped.load();
+}
+
 bool GuestSessionActive() {
     return sGuestFile.load() >= 0;
 }
@@ -2530,6 +2649,16 @@ void CommitGuestWorld() {
     if (file < 0) {
         return;
     }
+    // An empty file is better than overwriting: the player's own save and the host's world end up side by side
+    for (int slot = 0; slot < 3; slot++) {
+        if (slot != file && !SaveManager::Instance->SaveFile_Exist(slot)) {
+            SaveManager::Instance->SaveFile(slot); // writes the world in memory to that file; the guest file is untouched
+            Notification::Emit({ .message = "The host's world was saved in file " + std::to_string(slot + 1) +
+                                            "; your own save (file " + std::to_string(file + 1) + ") was not changed" });
+            CoopLog("guest world kept in the empty file %d (file %d untouched)", slot + 1, file + 1);
+            return;
+        }
+    }
     BackupSave(file);
     sCommitWrite = true;
     SaveManager::Instance->SaveFile(file);
@@ -2546,6 +2675,8 @@ void OnWorldSceneInit() {
     sKusaIntact.clear();
     sKanbanIntact.clear();
     sBombHeldBy.clear();
+    sBossNews.clear();
+    sBossTracks.clear();
     sBlocks.clear();
     sTorches.clear();
     sMotion.clear();
@@ -2714,6 +2845,37 @@ void HandleRemoteMotion(const nlohmann::json& payload) {
     if (fromOwner) {
         sLastStateFrame[from] = frame; // the owner is alive and simulating this room
     }
+}
+
+void HandleRemoteBossPhase(const nlohmann::json& payload) {
+    int64_t scene, room, actorId, index, action, health;
+    if (!payload.is_object() || !Json::GetInt(payload, "scene", 0, 0x7FFF, scene) ||
+        !Json::GetInt(payload, "room", 0, 127, room) || !Json::GetInt(payload, "actorId", 0, 0x7FFF, actorId) ||
+        !Json::GetInt(payload, "index", 0, 0x7FFF, index) || !Json::GetInt(payload, "action", 0, 255, action) ||
+        !Json::GetInt(payload, "health", -32768, 32767, health)) {
+        sStats.badPackets++;
+        SPDLOG_WARN("[Coop] malformed BOSS_PHASE packet ignored");
+        return;
+    }
+    sStats.bossPhaseReceived++;
+    if (!FromSameInstance(payload)) {
+        sStats.otherAgeIgnored++;
+        return;
+    }
+    if (!WorldSyncActive() || scene != gPlayState->sceneNum || room != gPlayState->roomCtx.curRoom.num) {
+        return;
+    }
+    uint32_t from = 0;
+    if (payload.contains("clientId") && payload.at("clientId").is_number_unsigned()) {
+        from = payload.at("clientId").get<uint32_t>();
+    }
+    std::lock_guard<std::recursive_mutex> lock(sMutex);
+    if (!sPuppetRoom || from != sOwnerId) {
+        return; // only the owner of the room says what phase its boss is in
+    }
+    BossPhaseNews& news = sBossNews[{ static_cast<int32_t>(actorId), static_cast<int32_t>(index) }];
+    news.action = static_cast<int>(action);
+    news.frame = static_cast<int64_t>(gPlayState->gameplayFrames);
 }
 
 void HandleRemoteBomb(const nlohmann::json& payload) {

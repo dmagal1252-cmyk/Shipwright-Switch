@@ -329,6 +329,7 @@ void Anchor::HandlePacket_UpdateTeamState(nlohmann::json payload) {
 
         if (adoptHostWorld) {
             Coop::BeginGuestSession(gSaveContext.fileNum);
+            Coop::NoteGuestDroppedFlags(droppedFlags);
         }
         Notification::Emit({
             .message = adoptHostWorld ? (droppedFlags > 0 ? "Entered the host's world (" + std::to_string(droppedFlags) +

@@ -128,3 +128,33 @@ void Anchor::SendPacket_WorldMotion(int32_t scene, int32_t room, const nlohmann:
 void Anchor::HandlePacket_WorldMotion(nlohmann::json payload) {
     Coop::HandleRemoteMotion(payload);
 }
+
+/**
+ * BOSS_PHASE
+ *
+ * The owner of a boss room says which phase (position of its actionFunc in the boss's action list, see BossActions.inc) the
+ * boss is in and its life. Sent when the phase changes and every ~2 s. The others compare it with their own copy.
+ */
+void Anchor::SendPacket_BossPhase(int32_t scene, int32_t room, int32_t actorId, int32_t index, int32_t action,
+                                  int32_t health) {
+    if (!IsSaveLoaded()) {
+        return;
+    }
+
+    nlohmann::json payload;
+    payload["type"] = BOSS_PHASE;
+    payload["targetTeamId"] = CVarGetString(CVAR_REMOTE_ANCHOR("TeamId"), "default");
+    payload["quiet"] = true;
+    payload["scene"] = scene;
+    payload["room"] = room;
+    payload["actorId"] = actorId;
+    payload["index"] = index;
+    payload["action"] = action;
+    payload["health"] = health;
+
+    SendJsonToRemote(payload);
+}
+
+void Anchor::HandlePacket_BossPhase(nlohmann::json payload) {
+    Coop::HandleRemoteBossPhase(payload);
+}
