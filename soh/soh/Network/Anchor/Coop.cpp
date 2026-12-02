@@ -57,6 +57,7 @@ void ObjLift_SetupFall(ObjLift* lift);
 void ObjLift_Wait(ObjLift* lift, PlayState* play);
 void ObjLift_Shake(ObjLift* lift, PlayState* play);
 void ObjLift_Fall(ObjLift* lift, PlayState* play);
+int BossGoma_CoopForcePhase(BossGoma* boss, PlayState* play, int action); // z_boss_goma.c: puts our copy in the owner's phase
 extern PlayState* gPlayState;
 extern Actor* gCoopUpdatingActor; // defined in z_actor.c: the actor whose own update is running
 }
@@ -1620,6 +1621,7 @@ std::map<std::array<int32_t, 2>, BossPhaseNews> sBossNews; // (actor id, index) 
 std::map<Actor*, BossTrack> sBossTracks;
 constexpr int kBossBeaconEveryFrames = 40; // the owner repeats its phase every 2 s even if it did not change
 constexpr int64_t kBossOutOfStepMs = 2000;
+constexpr int64_t kBossForceMs = 250; // a Gohma copy stuck this long in another phase than the owner's is forced into it
 constexpr int kKanbanSign = 0; // ENKANBAN_SIGN, an enum local to z_en_kanban.c (the first value)
 std::map<Actor*, uint32_t> sHitObjects; // scenery / background actors our attacks hit last frame -> the damage type
 struct BombHold {
@@ -2436,7 +2438,8 @@ void TickBossPhase() {
         if (it != sBossTracks.end()) {
             track = it->second;
         }
-        if (track.lastSeen != action) {
+        const bool phaseChanged = track.lastSeen != action;
+        if (phaseChanged) {
             track.lastSeen = action;
             CoopLog("boss %s phase -> %s (#%d)", KeyLabel(MakeKey(actor)).c_str(), BossActionName(actor->id, action),
                     action);
@@ -2454,15 +2457,32 @@ void TickBossPhase() {
             if (news != sBossNews.end() && frame - news->second.frame <= kBossBeaconEveryFrames * 3) {
                 const int64_t now = NowMs();
                 if (news->second.action != action) {
-                    if (track.outOfStepSinceMs == 0) {
+                    if (track.outOfStepSinceMs == 0 || phaseChanged) {
+                        // our copy moved on by itself: only a copy that stays in one wrong phase is "stuck"
                         track.outOfStepSinceMs = now;
-                    } else if (!track.outOfStepLogged && now - track.outOfStepSinceMs >= kBossOutOfStepMs) {
-                        track.outOfStepLogged = true;
-                        sStats.bossPhaseOutOfStep++;
-                        CoopLog("boss %s: our copy is in %s, the owner's in %s (for %d ms)",
-                                KeyLabel(MakeKey(actor)).c_str(), BossActionName(actor->id, action),
-                                BossActionName(actor->id, news->second.action),
-                                static_cast<int>(now - track.outOfStepSinceMs));
+                    } else {
+                        const int64_t stuckMs = now - track.outOfStepSinceMs;
+                        // Gohma: almost at once (kBossForceMs, about 5 frames: enough to ignore the normal frame or two
+                        // of difference between the devices) bring our copy to the owner's phase with the game's own
+                        // setup. The position already follows the owner; without this the copy stays in its intro /
+                        // idle animation on the floor.
+                        if (stuckMs >= kBossForceMs && actor->id == ACTOR_BOSS_GOMA &&
+                            BossGoma_CoopForcePhase(reinterpret_cast<BossGoma*>(actor), gPlayState,
+                                                    news->second.action) != 0) {
+                            CoopLog("boss %s: our copy was in %s for %d ms: forced into the owner's phase (%s)",
+                                    KeyLabel(MakeKey(actor)).c_str(), BossActionName(actor->id, action),
+                                    static_cast<int>(stuckMs), BossActionName(actor->id, news->second.action));
+                            sStats.bossPhaseForced++;
+                            track.lastSeen = -2; // the next check logs the new phase
+                            track.outOfStepSinceMs = now;
+                            track.outOfStepLogged = false;
+                        } else if (stuckMs >= kBossOutOfStepMs && !track.outOfStepLogged) {
+                            track.outOfStepLogged = true;
+                            sStats.bossPhaseOutOfStep++;
+                            CoopLog("boss %s: our copy is in %s, the owner's in %s (for %d ms)",
+                                    KeyLabel(MakeKey(actor)).c_str(), BossActionName(actor->id, action),
+                                    BossActionName(actor->id, news->second.action), static_cast<int>(stuckMs));
+                        }
                     }
                 } else {
                     if (track.outOfStepLogged) {
@@ -2550,7 +2570,8 @@ void ProbeLog(const char* what, const ProbeActor& p, int64_t frame, const std::s
 }
 
 void TickProbe() {
-    if (!ProbeEnabled() || gPlayState == nullptr) {
+    // (no save loaded = the title screen's demo scene: its trees "disappearing" is only noise)
+    if (!ProbeEnabled() || gPlayState == nullptr || Anchor::Instance == nullptr || !Anchor::Instance->IsSaveLoaded()) {
         sProbeActors.clear();
         return;
     }

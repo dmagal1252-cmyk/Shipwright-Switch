@@ -2190,3 +2190,93 @@ void BossGoma_SpawnChildGohma(BossGoma* this, PlayState* play, s16 i) {
 
     this->childrenGohmaState[i] = 1;
 }
+
+/**
+ * Co-op (Anchor): our copy of Gohma has been stuck in a phase different from the room owner's (typically still waiting in
+ * the "meeting Gohma" intro, which only triggers for the Link that looks at the ceiling). Brings it to the owner's phase
+ * with the game's own setup functions. If it was in the intro, the intro is closed the way it ends itself (state 150):
+ * sub camera released, player freed, battle flag and music. `action` is the position in the list of actions
+ * (BossActions.inc, tools/gen_boss_table.py): 2 FloorIdle ... 17 FloorDamaged. Defeated (0) and Encounter (1) are not forced.
+ * Returns 1 if the phase was applied.
+ */
+int BossGoma_CoopForcePhase(BossGoma* this, PlayState* play, int action) {
+    if (action < 2 || action > 17 || this->actionFunc == BossGoma_Defeated) {
+        return 0;
+    }
+
+    if (this->actionFunc == BossGoma_Encounter) {
+        if (this->subCameraId != 0) {
+            Camera* cam = Play_GetCamera(play, 0);
+
+            cam->eye = this->subCameraEye;
+            cam->eyeNext = this->subCameraEye;
+            cam->at = this->subCameraAt;
+            func_800C08AC(play, this->subCameraId, 0);
+            this->subCameraId = 0;
+            Play_ChangeCameraStatus(play, 0, 3);
+        }
+        if (this->actionState != 0 && this->actionState != 3) {
+            func_80064534(play, &play->csCtx);
+            Player_SetCsActionWithHaltedActors(play, &this->actor, 7);
+        }
+        Flags_SetEventChkInf(EVENTCHKINF_BEGAN_GOHMA_BATTLE);
+        Audio_QueueSeqCmd(SEQ_PLAYER_BGM_MAIN << 24 | NA_BGM_BOSS);
+        this->actor.flags |= ACTOR_FLAG_ATTENTION_ENABLED;
+        this->disableGameplayLogic = false;
+        this->patienceTimer = 200;
+    }
+
+    switch (action) {
+        case 2:
+            BossGoma_SetupFloorIdle(this);
+            break;
+        case 3:
+            BossGoma_SetupCeilingIdle(this);
+            break;
+        case 4:
+            BossGoma_SetupFallJump(this);
+            break;
+        case 5:
+            BossGoma_SetupFallStruckDown(this);
+            break;
+        case 6:
+            BossGoma_SetupCeilingSpawnGohmas(this);
+            break;
+        case 7:
+            BossGoma_SetupCeilingPrepareSpawnGohmas(this);
+            break;
+        case 8:
+            BossGoma_SetupWallClimb(this);
+            break;
+        case 9:
+            BossGoma_SetupCeilingMoveToCenter(this);
+            break;
+        case 10:
+            BossGoma_SetupFloorMain(this);
+            break;
+        case 11:
+            BossGoma_SetupFloorLand(this);
+            break;
+        case 12:
+            BossGoma_SetupFloorLandStruckDown(this);
+            break;
+        case 13:
+            BossGoma_SetupFloorStunned(this);
+            break;
+        case 14:
+            BossGoma_SetupFloorAttackPosture(this);
+            break;
+        case 15:
+            BossGoma_SetupFloorPrepareAttack(this);
+            break;
+        case 16:
+            BossGoma_SetupFloorAttack(this);
+            break;
+        case 17:
+            BossGoma_SetupFloorDamaged(this);
+            break;
+        default:
+            return 0;
+    }
+    return 1;
+}

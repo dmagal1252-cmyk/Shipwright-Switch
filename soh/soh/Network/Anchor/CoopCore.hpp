@@ -133,6 +133,7 @@ struct Stats {
     uint32_t bossPhaseSent = 0;     // BOSS_PHASE packets sent (this device owned the boss room)
     uint32_t bossPhaseReceived = 0;
     uint32_t bossPhaseOutOfStep = 0; // times our copy of a boss stayed in another phase than the owner's for over 2 s
+    uint32_t bossPhaseForced = 0;    // times our copy of Gohma was put in the owner's phase (stuck for 250 ms)
     uint32_t bombDisputes = 0;      // two players grabbed the same bomb at once (the lower id kept it)
     uint32_t badPackets = 0;
 };

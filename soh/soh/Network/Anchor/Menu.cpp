@@ -324,8 +324,10 @@ void AnchorMainMenu(WidgetInfo& info) {
                     coopStats.sceneryIn, coopStats.sceneryBroken, coopStats.sceneryRemoved);
         ImGui::Text("Bombs: thrown here %u, partners' bombs spawned here %u, grabbed by two at once %u", coopStats.bombsOut,
                     coopStats.bombsIn, coopStats.bombDisputes);
-        ImGui::Text("Boss phase: sent %u, received %u, our copy out of step %u time(s) (details in coop-log.txt)",
-                    coopStats.bossPhaseSent, coopStats.bossPhaseReceived, coopStats.bossPhaseOutOfStep);
+        ImGui::Text("Boss phase: sent %u, received %u, our copy out of step %u time(s), put in the owner's phase %u time(s) "
+                    "(details in coop-log.txt)",
+                    coopStats.bossPhaseSent, coopStats.bossPhaseReceived, coopStats.bossPhaseOutOfStep,
+                    coopStats.bossPhaseForced);
         ImGui::Text("Push blocks / torches: announced here %u, reported by partners %u", coopStats.objectsOut,
                     coopStats.objectsIn);
         ImGui::Text("Moving mechanisms: packets sent %u, received %u, pulled into place %u (%u were far off), phase fixed %u",
