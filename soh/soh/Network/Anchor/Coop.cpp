@@ -1620,6 +1620,7 @@ struct BossTrack {
     int lastSeen = -2;        // phase of our copy at the last check
     int64_t outOfStepSinceMs = 0;
     bool outOfStepLogged = false;
+    int64_t lastForceMs = 0;  // when our copy was last put in the owner's phase (no more often than kBossForceCooldownMs)
 };
 std::map<std::array<int32_t, 2>, BossPhaseNews> sBossNews; // (actor id, index) -> the owner's phase
 std::map<Actor*, BossTrack> sBossTracks;
@@ -1627,6 +1628,12 @@ constexpr int kBossBeaconEveryFrames = 40; // the owner repeats its phase every 
 constexpr int64_t kBossOutOfStepMs = 2000;
 constexpr int64_t kBossForceMs = 250; // a Gohma copy stuck this long in another phase than the owner's is forced into it
 constexpr int64_t kBossForceNeighborMs = 600; // ...unless the two phases are neighbours in its cycle (a frame or two apart)
+constexpr int64_t kBossForceCooldownMs = 1000; // after a forced phase the copy runs on its own for at least this long (no flicker)
+constexpr int64_t kBossForceOtherMs = 600;     // the other bosses (generated setups): their cycles are not known one by one
+
+bool BossPhaseMatchEnabled() {
+    return CVarGetInteger(CVAR_REMOTE_ANCHOR("Coop.BossPhaseMatch"), 1) != 0;
+}
 
 // Gohma phases that follow one another in its own logic (positions in the action list of BossActions.inc): our copy being one
 // step ahead of / behind the owner's is the normal lag between two devices, not a copy that is lost.
@@ -2489,21 +2496,34 @@ void TickBossPhase() {
                         track.outOfStepSinceMs = now;
                     } else {
                         const int64_t stuckMs = now - track.outOfStepSinceMs;
-                        // Gohma: almost at once (kBossForceMs, about 5 frames: enough to ignore the normal frame or two
-                        // of difference between the devices) bring our copy to the owner's phase with the game's own
-                        // setup. The position already follows the owner; without this the copy stays in its intro /
-                        // idle animation on the floor.
-                        const bool neighbors = actor->id == ACTOR_BOSS_GOMA &&
-                                               GomaPhasesAreNeighbors(action, news->second.action);
-                        if (stuckMs >= (neighbors ? kBossForceNeighborMs : kBossForceMs) &&
-                            actor->id == ACTOR_BOSS_GOMA &&
-                            BossGoma_CoopForcePhase(reinterpret_cast<BossGoma*>(actor), gPlayState,
-                                                    news->second.action, news->second.timer,
-                                                    news->second.anim) != 0) {
+                        // Bring our copy to the owner's phase with the game's own setup of that phase (the position
+                        // already follows the owner; without this the copy stays in its intro / idle animation).
+                        // Gohma: almost at once (kBossForceMs, about 5 frames: enough to ignore the normal frame or two of
+                        // difference between the devices) and with its own function (it also closes the intro and creates
+                        // the room's slab). Every other boss: the generated one, a little more patiently, and never into or
+                        // out of a phase that is a cutscene / intro / death each device runs by itself.
+                        const bool isGoma = actor->id == ACTOR_BOSS_GOMA;
+                        const bool neighbors = isGoma && GomaPhasesAreNeighbors(action, news->second.action);
+                        const int64_t waitMs = isGoma ? (neighbors ? kBossForceNeighborMs : kBossForceMs)
+                                                      : kBossForceOtherMs;
+                        bool forced = false;
+                        if (BossPhaseMatchEnabled() && stuckMs >= waitMs &&
+                            now - track.lastForceMs >= kBossForceCooldownMs) {
+                            if (isGoma) {
+                                forced = BossGoma_CoopForcePhase(reinterpret_cast<BossGoma*>(actor), gPlayState,
+                                                                 news->second.action, news->second.timer,
+                                                                 news->second.anim) != 0;
+                            } else if (!BossPhaseIsLocalOnly(actor->id, action) &&
+                                       !BossPhaseIsLocalOnly(actor->id, news->second.action)) {
+                                forced = BossForcePhaseGeneric(actor, gPlayState, news->second.action);
+                            }
+                        }
+                        if (forced) {
                             CoopLog("boss %s: our copy was in %s for %d ms: forced into the owner's phase (%s)",
                                     KeyLabel(MakeKey(actor)).c_str(), BossActionName(actor->id, action),
                                     static_cast<int>(stuckMs), BossActionName(actor->id, news->second.action));
                             sStats.bossPhaseForced++;
+                            track.lastForceMs = now;
                             track.lastSeen = -2; // the next check logs the new phase
                             track.outOfStepSinceMs = now;
                             track.outOfStepLogged = false;

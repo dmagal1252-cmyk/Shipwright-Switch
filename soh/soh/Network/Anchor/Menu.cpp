@@ -244,6 +244,13 @@ void AnchorMainMenu(WidgetInfo& info) {
                                 .Tooltip("Platforms, fans, rollers and guillotines that move on their own are kept at the "
                                          "same point of their cycle as the room owner's: yours is sped up when it is "
                                          "behind and held back when it is ahead. Turn it off if a mechanism misbehaves."));
+    UIWidgets::CVarCheckbox("Match Boss Phases", CVAR_REMOTE_ANCHOR("Coop.BossPhaseMatch"),
+                            UIWidgets::CheckboxOptions()
+                                .Color(THEME_COLOR)
+                                .DefaultValue(true)
+                                .Tooltip("When the room owner's boss is in another phase than yours for a moment (its position "
+                                         "already follows the owner), yours is put in the owner's phase with the game's own "
+                                         "setup of that phase. Intros and deaths stay local. Turn it off if a boss misbehaves."));
     UIWidgets::CVarCheckbox("Record Animations for Comparison (Developer)", CVAR_REMOTE_ANCHOR("Coop.Probe"),
                             UIWidgets::CheckboxOptions()
                                 .Color(THEME_COLOR)
