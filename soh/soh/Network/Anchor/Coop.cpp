@@ -57,7 +57,9 @@ void ObjLift_SetupFall(ObjLift* lift);
 void ObjLift_Wait(ObjLift* lift, PlayState* play);
 void ObjLift_Shake(ObjLift* lift, PlayState* play);
 void ObjLift_Fall(ObjLift* lift, PlayState* play);
-int BossGoma_CoopForcePhase(BossGoma* boss, PlayState* play, int action); // z_boss_goma.c: puts our copy in the owner's phase
+// z_boss_goma.c: puts our copy in the owner's phase (timer / animFrameX100: the owner's, or -1), and reads ours for sending
+int BossGoma_CoopForcePhase(BossGoma* boss, PlayState* play, int action, int timer, int animFrameX100);
+void BossGoma_CoopPhaseExtra(BossGoma* boss, int* timer, int* animFrameX100);
 extern PlayState* gPlayState;
 extern Actor* gCoopUpdatingActor; // defined in z_actor.c: the actor whose own update is running
 }
@@ -1609,6 +1611,8 @@ std::set<Actor*> sKanbanIntact;
 struct BossPhaseNews {
     int action = -1;
     int64_t frame = 0;
+    int timer = -1; // the owner's countdown to its next action and skeleton frame * 100 (-1 = not sent)
+    int anim = -1;
 };
 struct BossTrack {
     int lastSent = -2;
@@ -1622,6 +1626,24 @@ std::map<Actor*, BossTrack> sBossTracks;
 constexpr int kBossBeaconEveryFrames = 40; // the owner repeats its phase every 2 s even if it did not change
 constexpr int64_t kBossOutOfStepMs = 2000;
 constexpr int64_t kBossForceMs = 250; // a Gohma copy stuck this long in another phase than the owner's is forced into it
+constexpr int64_t kBossForceNeighborMs = 600; // ...unless the two phases are neighbours in its cycle (a frame or two apart)
+
+// Gohma phases that follow one another in its own logic (positions in the action list of BossActions.inc): our copy being one
+// step ahead of / behind the owner's is the normal lag between two devices, not a copy that is lost.
+bool GomaPhasesAreNeighbors(int a, int b) {
+    static const int kPairs[][2] = {
+        { 10, 14 }, { 14, 15 }, { 15, 16 }, { 16, 2 }, { 2, 10 },  // floor: main -> posture -> prepare -> attack -> idle -> main
+        { 10, 8 },  { 8, 9 },   { 9, 7 },   { 7, 6 },  { 6, 3 },   // wall climb and ceiling: eggs
+        { 3, 9 },   { 3, 4 },   { 4, 11 },  { 11, 10 },            // fall back to the floor
+        { 5, 12 },  { 12, 13 }, { 13, 10 }, { 13, 17 }, { 17, 10 } // struck down, stunned, damaged
+    };
+    for (const auto& pair : kPairs) {
+        if ((pair[0] == a && pair[1] == b) || (pair[0] == b && pair[1] == a)) {
+            return true;
+        }
+    }
+    return false;
+}
 constexpr int kKanbanSign = 0; // ENKANBAN_SIGN, an enum local to z_en_kanban.c (the first value)
 std::map<Actor*, uint32_t> sHitObjects; // scenery / background actors our attacks hit last frame -> the damage type
 struct BombHold {
@@ -2446,8 +2468,13 @@ void TickBossPhase() {
         }
         if (owner) {
             if (action != track.lastSent || frame - track.lastSendFrame >= kBossBeaconEveryFrames) {
+                int extraTimer = -1;
+                int extraAnim = -1;
+                if (actor->id == ACTOR_BOSS_GOMA) {
+                    BossGoma_CoopPhaseExtra(reinterpret_cast<BossGoma*>(actor), &extraTimer, &extraAnim);
+                }
                 Anchor::Instance->SendPacket_BossPhase(gPlayState->sceneNum, gPlayState->roomCtx.curRoom.num, actor->id,
-                                                       index, action, actor->colChkInfo.health);
+                                                       index, action, actor->colChkInfo.health, extraTimer, extraAnim);
                 sStats.bossPhaseSent++;
                 track.lastSent = action;
                 track.lastSendFrame = frame;
@@ -2466,9 +2493,13 @@ void TickBossPhase() {
                         // of difference between the devices) bring our copy to the owner's phase with the game's own
                         // setup. The position already follows the owner; without this the copy stays in its intro /
                         // idle animation on the floor.
-                        if (stuckMs >= kBossForceMs && actor->id == ACTOR_BOSS_GOMA &&
+                        const bool neighbors = actor->id == ACTOR_BOSS_GOMA &&
+                                               GomaPhasesAreNeighbors(action, news->second.action);
+                        if (stuckMs >= (neighbors ? kBossForceNeighborMs : kBossForceMs) &&
+                            actor->id == ACTOR_BOSS_GOMA &&
                             BossGoma_CoopForcePhase(reinterpret_cast<BossGoma*>(actor), gPlayState,
-                                                    news->second.action) != 0) {
+                                                    news->second.action, news->second.timer,
+                                                    news->second.anim) != 0) {
                             CoopLog("boss %s: our copy was in %s for %d ms: forced into the owner's phase (%s)",
                                     KeyLabel(MakeKey(actor)).c_str(), BossActionName(actor->id, action),
                                     static_cast<int>(stuckMs), BossActionName(actor->id, news->second.action));
@@ -3273,6 +3304,12 @@ void HandleRemoteBossPhase(const nlohmann::json& payload) {
     BossPhaseNews& news = sBossNews[{ static_cast<int32_t>(actorId), static_cast<int32_t>(index) }];
     news.action = static_cast<int>(action);
     news.frame = static_cast<int64_t>(gPlayState->gameplayFrames);
+    // optional: where the owner's boss is in this phase (older senders do not have these)
+    int64_t timer = -1, anim = -1;
+    Json::GetInt(payload, "timer", 0, 32767, timer);
+    Json::GetInt(payload, "anim", 0, 100000000, anim);
+    news.timer = static_cast<int>(timer);
+    news.anim = static_cast<int>(anim);
 }
 
 void HandleRemoteBomb(const nlohmann::json& payload) {

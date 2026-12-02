@@ -136,7 +136,7 @@ void Anchor::HandlePacket_WorldMotion(nlohmann::json payload) {
  * boss is in and its life. Sent when the phase changes and every ~2 s. The others compare it with their own copy.
  */
 void Anchor::SendPacket_BossPhase(int32_t scene, int32_t room, int32_t actorId, int32_t index, int32_t action,
-                                  int32_t health) {
+                                  int32_t health, int32_t timer, int32_t animX100) {
     if (!IsSaveLoaded()) {
         return;
     }
@@ -151,6 +151,12 @@ void Anchor::SendPacket_BossPhase(int32_t scene, int32_t room, int32_t actorId, 
     payload["index"] = index;
     payload["action"] = action;
     payload["health"] = health;
+    if (timer >= 0) {
+        payload["timer"] = timer;
+    }
+    if (animX100 >= 0) {
+        payload["anim"] = animX100;
+    }
 
     SendJsonToRemote(payload);
 }

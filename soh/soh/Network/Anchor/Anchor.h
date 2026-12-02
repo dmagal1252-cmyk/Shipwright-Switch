@@ -198,7 +198,9 @@ class Anchor : public Network {
     void SendPacket_WorldObject(int32_t kind, int32_t scene, int32_t room, int32_t actorId, int32_t index, int32_t ix,
                                 int32_t iy, int32_t iz, int32_t a, int32_t b, int32_t c);
     void SendPacket_WorldMotion(int32_t scene, int32_t room, const nlohmann::json& entries);
-    void SendPacket_BossPhase(int32_t scene, int32_t room, int32_t actorId, int32_t index, int32_t action, int32_t health);
+    // timer / animX100: where the boss is in its phase (optional, -1 = not sent); a copy forced into the phase starts there
+    void SendPacket_BossPhase(int32_t scene, int32_t room, int32_t actorId, int32_t index, int32_t action, int32_t health,
+                              int32_t timer = -1, int32_t animX100 = -1);
     void SendPacket_BombSpawn(int32_t scene, int32_t actorId, int32_t x, int32_t y, int32_t z, int32_t rotY,
                               int32_t speedX100, int32_t velYX100, int32_t timer, uint32_t netId, int mode);
     void SendPacket_ClearTeamState(std::string teamId);

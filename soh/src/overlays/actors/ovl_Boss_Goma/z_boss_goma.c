@@ -2197,9 +2197,11 @@ void BossGoma_SpawnChildGohma(BossGoma* this, PlayState* play, s16 i) {
  * with the game's own setup functions. If it was in the intro, the intro is closed the way it ends itself (state 150):
  * sub camera released, player freed, battle flag and music. `action` is the position in the list of actions
  * (BossActions.inc, tools/gen_boss_table.py): 2 FloorIdle ... 17 FloorDamaged. Defeated (0) and Encounter (1) are not forced.
+ * `timer` (framesUntilNextAction) and `animFrameX100` (skeleton frame * 100) are the owner's values at that moment, or -1:
+ * the copy then enters the phase at the same point of its cycle instead of restarting it.
  * Returns 1 if the phase was applied.
  */
-int BossGoma_CoopForcePhase(BossGoma* this, PlayState* play, int action) {
+int BossGoma_CoopForcePhase(BossGoma* this, PlayState* play, int action, int timer, int animFrameX100) {
     if (action < 2 || action > 17 || this->actionFunc == BossGoma_Defeated) {
         return 0;
     }
@@ -2224,6 +2226,24 @@ int BossGoma_CoopForcePhase(BossGoma* this, PlayState* play, int action) {
         this->actor.flags |= ACTOR_FLAG_ATTENTION_ENABLED;
         this->disableGameplayLogic = false;
         this->patienceTimer = 200;
+
+        // The rock slab that seals the room is only created by the intro (state 2, or state 0 when the battle was already
+        // begun); a copy that skips the intro would stay without it. Same place and parameters as the game's own.
+        {
+            Actor* door;
+            s32 hasDoor = 0;
+
+            for (door = play->actorCtx.actorLists[ACTORCAT_DOOR].head; door != NULL; door = door->next) {
+                if (door->id == ACTOR_DOOR_SHUTTER && ((door->params >> 6) & 0xF) == SHUTTER_GOHMA_BLOCK) {
+                    hasDoor = 1;
+                    break;
+                }
+            }
+            if (!hasDoor) {
+                Actor_SpawnAsChild(&play->actorCtx, &this->actor, play, ACTOR_DOOR_SHUTTER, 164.72f, -480.0f,
+                                   397.68002f, 0, -0x705C, 0, SHUTTER_GOHMA_BLOCK << 6);
+            }
+        }
     }
 
     switch (action) {
@@ -2278,5 +2298,25 @@ int BossGoma_CoopForcePhase(BossGoma* this, PlayState* play, int action) {
         default:
             return 0;
     }
+
+    if (timer >= 0) {
+        this->framesUntilNextAction = timer;
+    }
+    if (animFrameX100 >= 0) {
+        f32 frame = animFrameX100 / 100.0f;
+
+        if (frame > this->skelanime.endFrame) {
+            frame = this->skelanime.endFrame;
+        }
+        this->skelanime.curFrame = frame;
+    }
     return 1;
+}
+
+/**
+ * Co-op (Anchor): what the owner sends along with its phase, so that a copy forced into it starts at the same point.
+ */
+void BossGoma_CoopPhaseExtra(BossGoma* this, int* timer, int* animFrameX100) {
+    *timer = this->framesUntilNextAction;
+    *animFrameX100 = (int)(this->skelanime.curFrame * 100.0f);
 }
