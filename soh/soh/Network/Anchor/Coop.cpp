@@ -2072,7 +2072,7 @@ void TickWebs() {
                     web->dyna.actor.params == 0 ? "floor" : "wall", web->isDestroyedSwitchFlag);
         }
 
-        const int state = WebState(web);
+        int state = WebState(web);
         if (state == 0) {
             const ObjectNews* stretch = LatestNews(2, tracked.ix, tracked.iy, tracked.iz, tracked.index);
             if (stretch != nullptr && stretch->seq > tracked.appliedStretch) {
@@ -2112,6 +2112,9 @@ void TickWebs() {
             }
         }
 
+        if (state == 0 && tracked.state != 0) {
+            state = tracked.state; // we have just put it in that phase ourselves for the partner: not ours to announce
+        }
         if (state != tracked.state) {
             // our own Link did it (or the flag made it burn): tell the partners, with the game's own numbers
             if (state == 1) {
@@ -2168,7 +2171,7 @@ void TickLifts() {
             tracked.state = LiftState(lift);
             CoopLog("platform seen: home=(%d,%d,%d) idx=%d", tracked.ix, tracked.iy, tracked.iz, tracked.index);
         }
-        const int state = LiftState(lift);
+        int state = LiftState(lift);
         if (state == 0 && lift->actionFunc == ObjLift_Wait) {
             const ObjectNews* news = LatestNews(4, tracked.ix, tracked.iy, tracked.iz, tracked.index);
             if (news != nullptr && news->seq > tracked.appliedSeq) {
@@ -2182,6 +2185,9 @@ void TickLifts() {
                 }
                 CoopLog("platform (%d,%d,%d) collapsing like the partner's", tracked.ix, tracked.iy, tracked.iz);
             }
+        }
+        if (state == 0 && tracked.state != 0) {
+            state = tracked.state; // put there by the partner's news just now
         }
         if (state != tracked.state) {
             if (tracked.state == 0 && state != 0) {
@@ -2501,6 +2507,9 @@ bool ProbeEnabled() {
 }
 
 bool ProbeCategory(const Actor* actor) {
+    if (actor->draw == nullptr) {
+        return false; // invisible triggers (message / cutscene tags): vanishing without an animation is their normal
+    }
     switch (actor->category) {
         case ACTORCAT_BG:
         case ACTORCAT_PROP:
